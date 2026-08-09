@@ -1,0 +1,296 @@
+import { INestApplication } from '@nestjs/common';
+import request from 'supertest';
+import { App } from 'supertest/types';
+import { createTestApp, uniqueSuffix } from './utils/test-app';
+import { PrismaService } from '../../src/prisma/prisma.service';
+
+const PASSWORD = 'password123';
+
+describe('Auth & multi-tenancy (e2e)', () => {
+  let app: INestApplication<App>;
+  let server: App;
+  let prisma: PrismaService;
+  const suffix = uniqueSuffix();
+
+  const emails = {
+    alice: `alice-${suffix}@example.com`,
+    bob: `bob-${suffix}@example.com`,
+    carol: `carol-${suffix}@example.com`,
+    dave: `dave-${suffix}@example.com`,
+  };
+
+  let aliceToken: string;
+  let aliceOrgId: string;
+  let bobToken: string;
+  let daveToken: string;
+
+  beforeAll(async () => {
+    app = await createTestApp();
+    server = app.getHttpServer();
+    prisma = app.get(PrismaService);
+  });
+
+  afterAll(async () => {
+    // Deleting orgs cascades memberships/invitations; then clean up the users.
+    await prisma.organization.deleteMany({
+      where: { name: { contains: suffix } },
+    });
+    await prisma.user.deleteMany({ where: { email: { contains: suffix } } });
+    await app.close();
+  });
+
+  describe('signup / login', () => {
+    it('signs up a new user with a new org and never leaks passwordHash', async () => {
+      const res = await request(server)
+        .post('/api/v1/auth/signup')
+        .send({
+          email: emails.alice,
+          password: PASSWORD,
+          name: 'Alice',
+          orgName: `Alice Org ${suffix}`,
+        })
+        .expect(201);
+
+      expect(res.body.accessToken).toEqual(expect.any(String));
+      expect(res.body.user.email).toBe(emails.alice);
+      expect(res.body.user).not.toHaveProperty('passwordHash');
+
+      aliceToken = res.body.accessToken;
+    });
+
+    it('rejects signing up with an email already in use', async () => {
+      await request(server)
+        .post('/api/v1/auth/signup')
+        .send({
+          email: emails.alice,
+          password: PASSWORD,
+          name: 'Alice',
+          orgName: 'Another Org',
+        })
+        .expect(409);
+    });
+
+    it('rejects login with the wrong password', async () => {
+      await request(server)
+        .post('/api/v1/auth/login')
+        .send({ email: emails.alice, password: 'wrong-password' })
+        .expect(401);
+    });
+
+    it('logs in with the correct credentials', async () => {
+      const res = await request(server)
+        .post('/api/v1/auth/login')
+        .send({ email: emails.alice, password: PASSWORD })
+        .expect(200);
+
+      expect(res.body.accessToken).toEqual(expect.any(String));
+    });
+
+    it('rejects unauthenticated access to a protected route', async () => {
+      await request(server).get('/api/v1/auth/me').expect(401);
+    });
+
+    it('returns the current user with their org memberships', async () => {
+      const res = await request(server)
+        .get('/api/v1/auth/me')
+        .set('Authorization', `Bearer ${aliceToken}`)
+        .expect(200);
+
+      expect(res.body.email).toBe(emails.alice);
+      expect(res.body.memberships).toHaveLength(1);
+      expect(res.body.memberships[0].role).toBe('OWNER');
+      aliceOrgId = res.body.memberships[0].org.id;
+    });
+  });
+
+  describe('cross-org isolation', () => {
+    beforeAll(async () => {
+      const res = await request(server)
+        .post('/api/v1/auth/signup')
+        .send({
+          email: emails.bob,
+          password: PASSWORD,
+          name: 'Bob',
+          orgName: `Bob Org ${suffix}`,
+        });
+      bobToken = res.body.accessToken;
+    });
+
+    it('does not list another org in "my orgs"', async () => {
+      const res = await request(server)
+        .get('/api/v1/orgs')
+        .set('Authorization', `Bearer ${bobToken}`)
+        .expect(200);
+
+      expect(
+        res.body.every((org: { id: string }) => org.id !== aliceOrgId),
+      ).toBe(true);
+    });
+
+    it("forbids a non-member from reading another org's members", async () => {
+      await request(server)
+        .get(`/api/v1/orgs/${aliceOrgId}/members`)
+        .set('Authorization', `Bearer ${bobToken}`)
+        .expect(403);
+    });
+
+    it('forbids a non-member from deleting another org', async () => {
+      await request(server)
+        .delete(`/api/v1/orgs/${aliceOrgId}`)
+        .set('Authorization', `Bearer ${bobToken}`)
+        .expect(403);
+    });
+
+    it('lets an actual member read their own org members', async () => {
+      const res = await request(server)
+        .get(`/api/v1/orgs/${aliceOrgId}/members`)
+        .set('Authorization', `Bearer ${aliceToken}`)
+        .expect(200);
+
+      expect(
+        res.body.some(
+          (m: { user: { email: string } }) => m.user.email === emails.alice,
+        ),
+      ).toBe(true);
+    });
+  });
+
+  describe('invitations', () => {
+    let inviteToken: string;
+    let carolToken: string;
+    let carolMembershipId: string;
+
+    beforeAll(async () => {
+      const res = await request(server)
+        .post('/api/v1/auth/signup')
+        .send({
+          email: emails.dave,
+          password: PASSWORD,
+          name: 'Dave',
+          orgName: `Dave Org ${suffix}`,
+        });
+      daveToken = res.body.accessToken;
+    });
+
+    it('forbids a non-member from inviting into an org', async () => {
+      await request(server)
+        .post(`/api/v1/orgs/${aliceOrgId}/invitations`)
+        .set('Authorization', `Bearer ${daveToken}`)
+        .send({ email: emails.carol, role: 'MEMBER' })
+        .expect(403);
+    });
+
+    it('lets an OWNER invite a new member by email', async () => {
+      const res = await request(server)
+        .post(`/api/v1/orgs/${aliceOrgId}/invitations`)
+        .set('Authorization', `Bearer ${aliceToken}`)
+        .send({ email: emails.carol, role: 'MEMBER' })
+        .expect(201);
+
+      expect(res.body.email).toBe(emails.carol);
+      expect(res.body.role).toBe('MEMBER');
+      inviteToken = res.body.token;
+    });
+
+    it('rejects accepting the invite from a different email than it was issued to', async () => {
+      await request(server)
+        .post('/api/v1/orgs/invitations/accept')
+        .set('Authorization', `Bearer ${daveToken}`)
+        .send({ token: inviteToken })
+        .expect(403);
+    });
+
+    it('lets the invited user accept once they sign up', async () => {
+      const signup = await request(server)
+        .post('/api/v1/auth/signup')
+        .send({
+          email: emails.carol,
+          password: PASSWORD,
+          name: 'Carol',
+          orgName: `Carol Org ${suffix}`,
+        });
+      carolToken = signup.body.accessToken;
+
+      await request(server)
+        .post('/api/v1/orgs/invitations/accept')
+        .set('Authorization', `Bearer ${carolToken}`)
+        .send({ token: inviteToken })
+        .expect(201);
+
+      const orgs = await request(server)
+        .get('/api/v1/orgs')
+        .set('Authorization', `Bearer ${carolToken}`)
+        .expect(200);
+      const aliceOrgMembership = orgs.body.find(
+        (org: { id: string }) => org.id === aliceOrgId,
+      );
+      expect(aliceOrgMembership.role).toBe('MEMBER');
+    });
+
+    it('rejects re-accepting an already-accepted invite', async () => {
+      await request(server)
+        .post('/api/v1/orgs/invitations/accept')
+        .set('Authorization', `Bearer ${carolToken}`)
+        .send({ token: inviteToken })
+        .expect(409);
+    });
+
+    it('forbids a MEMBER from inviting others', async () => {
+      await request(server)
+        .post(`/api/v1/orgs/${aliceOrgId}/invitations`)
+        .set('Authorization', `Bearer ${carolToken}`)
+        .send({ email: emails.dave, role: 'MEMBER' })
+        .expect(403);
+    });
+
+    it('lets the OWNER promote the MEMBER to ADMIN', async () => {
+      const members = await request(server)
+        .get(`/api/v1/orgs/${aliceOrgId}/members`)
+        .set('Authorization', `Bearer ${aliceToken}`)
+        .expect(200);
+      const carolMembership = members.body.find(
+        (m: { user: { email: string } }) => m.user.email === emails.carol,
+      );
+      carolMembershipId = carolMembership.id;
+
+      await request(server)
+        .patch(`/api/v1/orgs/${aliceOrgId}/members/${carolMembershipId}/role`)
+        .set('Authorization', `Bearer ${aliceToken}`)
+        .send({ role: 'ADMIN' })
+        .expect(200);
+    });
+
+    it('now lets Carol (ADMIN) invite others', async () => {
+      await request(server)
+        .post(`/api/v1/orgs/${aliceOrgId}/invitations`)
+        .set('Authorization', `Bearer ${carolToken}`)
+        .send({ email: emails.dave, role: 'MEMBER' })
+        .expect(201);
+    });
+
+    it('still forbids an ADMIN (non-OWNER) from changing roles', async () => {
+      await request(server)
+        .patch(`/api/v1/orgs/${aliceOrgId}/members/${carolMembershipId}/role`)
+        .set('Authorization', `Bearer ${carolToken}`)
+        .send({ role: 'MEMBER' })
+        .expect(403);
+    });
+  });
+
+  describe('last-owner protection', () => {
+    it("refuses to remove the org's only owner", async () => {
+      const members = await request(server)
+        .get(`/api/v1/orgs/${aliceOrgId}/members`)
+        .set('Authorization', `Bearer ${aliceToken}`)
+        .expect(200);
+      const aliceMembership = members.body.find(
+        (m: { user: { email: string } }) => m.user.email === emails.alice,
+      );
+
+      await request(server)
+        .delete(`/api/v1/orgs/${aliceOrgId}/members/${aliceMembership.id}`)
+        .set('Authorization', `Bearer ${aliceToken}`)
+        .expect(400);
+    });
+  });
+});
