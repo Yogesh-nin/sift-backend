@@ -1,16 +1,83 @@
 import { NestFactory } from '@nestjs/core';
-import { ValidationPipe } from '@nestjs/common';
+import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import helmet from 'helmet';
 import { AppModule } from './app.module';
+import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
+
+/**
+ * Mounts OpenAPI docs at /docs (JSON at /docs-json).
+ *
+ * Not behind the global prefix: setGlobalPrefix only applies to controller routes,
+ * and Swagger serves through middleware. It is also unaffected by JwtAuthGuard for
+ * the same reason — hence the production gating in bootstrap().
+ */
+function setupSwagger(app: INestApplication): void {
+  const config = new DocumentBuilder()
+    .setTitle('Sift API')
+    .setDescription(
+      [
+        'Multi-tenant AI knowledge base — organizations own documents, and members search them semantically or ask an AI copilot grounded in that content.',
+        '',
+        '**Authentication.** Call `POST /auth/signup` or `POST /auth/login`, then send the returned token as `Authorization: Bearer <token>`. Use the **Authorize** button above to apply it to every request here.',
+        '',
+        '**Organization scoping.** The token carries no organization context by design. Org-scoped routes take `:orgId` in the path, and membership is re-verified against the database on every request, so a role change takes effect immediately. Requesting an org you do not belong to returns `403`.',
+        '',
+        '**Errors** all share the shape `{ statusCode, message, error }`.',
+      ].join('\n'),
+    )
+    .setVersion('1.0')
+    .addBearerAuth(
+      { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' },
+      'bearer',
+    )
+    .addTag('auth', 'Signup, login, Google OAuth, and the current user')
+    .addTag(
+      'organizations',
+      'Organizations, membership, invitations, and roles',
+    )
+    .addTag('health', 'Service health')
+    .build();
+
+  const document = SwaggerModule.createDocument(app, config);
+  SwaggerModule.setup('docs', app, document, {
+    swaggerOptions: { persistAuthorization: true },
+    customSiteTitle: 'Sift API',
+  });
+}
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
+  const config = app.get(ConfigService);
+
+  // Security headers, and drop the X-Powered-By framework fingerprint.
+  app.use(helmet());
+
   app.setGlobalPrefix('api/v1');
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,
+      // Reject unknown properties instead of silently stripping them, so a client
+      // sending e.g. { role: 'OWNER' } to a route that ignores it gets a 400 rather
+      // than a misleading success.
+      forbidNonWhitelisted: true,
       transform: true,
     }),
   );
+  app.useGlobalFilters(new AllExceptionsFilter());
+
+  // API docs enumerate the attack surface, so they are off in production unless
+  // deliberately switched on — which is reasonable for a public portfolio deploy,
+  // but should be a decision rather than a default.
+  const isProduction = config.get<string>('NODE_ENV') === 'production';
+  if (!isProduction || config.get<string>('SWAGGER_ENABLED') === 'true') {
+    setupSwagger(app);
+  }
+
+  // Let PrismaService.onModuleDestroy actually run on SIGTERM.
+  app.enableShutdownHooks();
+
   await app.listen(process.env.PORT ?? 3000);
 }
 void bootstrap();

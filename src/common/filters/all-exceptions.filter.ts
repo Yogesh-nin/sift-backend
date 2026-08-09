@@ -1,0 +1,145 @@
+import {
+  ArgumentsHost,
+  Catch,
+  ExceptionFilter,
+  HttpException,
+  HttpStatus,
+  Logger,
+} from '@nestjs/common';
+import { Request, Response } from 'express';
+import { Prisma } from '../../generated/prisma/client';
+
+/** Plain number rather than the HttpStatus enum, so comparing against a numeric statusCode is type-safe. */
+const SERVER_ERROR_THRESHOLD = 500;
+
+/** The single error shape every failed request returns (see CLAUDE.md API conventions). */
+interface ErrorBody {
+  statusCode: number;
+  message: string | string[];
+  error: string;
+}
+
+/**
+ * One catch-all filter rather than a chain of narrower ones.
+ *
+ * Nest resolves multiple global filters by first match, and the precedence rules
+ * between globally-registered filters are subtle enough to be a footgun. Handling
+ * every case in one place makes the mapping explicit and order-independent.
+ */
+@Catch()
+export class AllExceptionsFilter implements ExceptionFilter {
+  private readonly logger = new Logger(AllExceptionsFilter.name);
+
+  catch(exception: unknown, host: ArgumentsHost): void {
+    const ctx = host.switchToHttp();
+    const response = ctx.getResponse<Response>();
+    const request = ctx.getRequest<Request>();
+
+    const body = this.toErrorBody(exception);
+
+    // 5xx means we didn't anticipate it — log the whole thing. 4xx is the client's
+    // problem and expected in normal operation, so it stays out of the error log.
+    if (body.statusCode >= SERVER_ERROR_THRESHOLD) {
+      this.logger.error(
+        `${request.method} ${request.url} -> ${body.statusCode}`,
+        exception instanceof Error ? exception.stack : String(exception),
+      );
+    }
+
+    response.status(body.statusCode).json(body);
+  }
+
+  private toErrorBody(exception: unknown): ErrorBody {
+    if (exception instanceof HttpException) {
+      return this.fromHttpException(exception);
+    }
+    if (exception instanceof Prisma.PrismaClientKnownRequestError) {
+      return this.fromPrismaError(exception);
+    }
+    if (exception instanceof Prisma.PrismaClientValidationError) {
+      // Malformed query built from client input — a bad request, not a server fault.
+      return {
+        statusCode: HttpStatus.BAD_REQUEST,
+        message: 'Invalid request',
+        error: 'Bad Request',
+      };
+    }
+    return {
+      statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
+      message: 'Internal server error',
+      error: 'Internal Server Error',
+    };
+  }
+
+  private fromHttpException(exception: HttpException): ErrorBody {
+    const statusCode = exception.getStatus();
+    const payload = exception.getResponse();
+
+    if (typeof payload === 'string') {
+      return { statusCode, message: payload, error: exception.name };
+    }
+
+    // ValidationPipe returns { statusCode, message: string[], error } — preserve the
+    // per-field array, it's the most useful part of a 400.
+    const record = payload as Record<string, unknown>;
+    return {
+      statusCode,
+      message: (record.message ?? exception.message) as string | string[],
+      error: (record.error ?? exception.name) as string,
+    };
+  }
+
+  private fromPrismaError(
+    exception: Prisma.PrismaClientKnownRequestError,
+  ): ErrorBody {
+    switch (exception.code) {
+      case 'P2002': // unique constraint violation
+        return {
+          statusCode: HttpStatus.CONFLICT,
+          message: `${this.targetOf(exception)} already exists`,
+          error: 'Conflict',
+        };
+      case 'P2025': // required record not found
+        return {
+          statusCode: HttpStatus.NOT_FOUND,
+          message: 'Record not found',
+          error: 'Not Found',
+        };
+      case 'P2003': // foreign key constraint violation
+        return {
+          statusCode: HttpStatus.BAD_REQUEST,
+          message: 'Related record does not exist',
+          error: 'Bad Request',
+        };
+      case 'P2014': // violates a required relation
+        return {
+          statusCode: HttpStatus.BAD_REQUEST,
+          message: 'Operation would break a required relation',
+          error: 'Bad Request',
+        };
+      default:
+        return {
+          statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
+          message: 'Internal server error',
+          error: 'Internal Server Error',
+        };
+    }
+  }
+
+  /**
+   * Names the offending field for P2002 without echoing the value back —
+   * "Email already exists", never "alice@example.com already exists".
+   */
+  private targetOf(exception: Prisma.PrismaClientKnownRequestError): string {
+    const target = exception.meta?.target;
+    const field = Array.isArray(target)
+      ? (target as string[])[0]
+      : typeof target === 'string'
+        ? target
+        : undefined;
+    if (!field) {
+      return 'Record';
+    }
+    return field.charAt(0).toUpperCase() + field.slice(1);
+  }
+}

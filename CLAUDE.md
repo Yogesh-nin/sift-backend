@@ -8,6 +8,19 @@ Multi-tenant AI knowledge base SaaS (backend only — frontend is a separate rep
 
 Full requirements/roadmap doc: `docs/roadmap.md` (copy the one from planning into this repo when you init it).
 
+## Decision log — keep this updated
+
+`docs/decisions.md` records every non-obvious choice with its rationale, trade-off, and a compressed
+"In an interview" line. **The user is using this to prepare for interviews, so it is a primary
+deliverable, not incidental documentation.**
+
+Add an entry whenever a choice had a real alternative — if there was only one sensible option, it
+isn't a decision and doesn't belong there. Never renumber existing entries; supersede them instead,
+because a changed mind is itself worth explaining. Also update the **Deferred decisions** table when
+something is knowingly skipped, and the **Mistakes made and caught** section when verification
+surfaces a real bug — that section is deliberately honest and is some of the strongest interview
+material in the repo.
+
 ## Tech Stack
 
 - NestJS + TypeScript
@@ -54,6 +67,8 @@ See roadmap doc for full detail. Core entities: `Organization`, `User`, `Members
 
 - REST, versioned under `/api/v1`
 - DTOs validated with `class-validator`
+- **Every new endpoint gets OpenAPI decorators** — `@ApiOperation`, `@ApiResponse` for each status it can return, and `@ApiProperty` on any new DTO field. The CLI plugin is deliberately not used (see `docs/decisions.md` D-30), so inference won't cover for a missing decorator. An e2e test in `test/e2e/hardening.e2e-spec.ts` asserts every route appears in the spec under `/api/v1` — add new paths to that list.
+- Swagger UI is at `/docs`, spec at `/docs-json`. Note it mounts as middleware, so the global prefix and `JwtAuthGuard` do **not** apply to it; it is gated off in production unless `SWAGGER_ENABLED=true`.
 - Errors: use Nest's built-in `HttpException` subclasses, consistent error shape `{ statusCode, message, error }`
 - Every protected route uses a guard that resolves `req.user` and `req.orgId` — never read org context from a request body/query param directly
 
@@ -72,6 +87,7 @@ Keep a `.env.example` in the repo with these keys (no real values). Never commit
 ## Commands
 
 ```
+nvm use                   # Node 24.x — pinned in .nvmrc, enforced by engines + engine-strict
 npm run start:dev        # local dev server (watch mode)
 npm run build             # tsc build via nest build
 npm run test              # jest unit tests
@@ -84,6 +100,12 @@ npx prisma studio         # inspect DB
 
 docker compose up -d      # local Postgres (pgvector/pgvector:pg16) + Redis
 ```
+**Node version is pinned to 24.x** (`.nvmrc`, `engines` in `package.json`, `engine-strict=true` in `.npmrc`). See `docs/decisions.md` D-32 for why all three.
+
+**`npm install` in this working copy; `npm ci` in CI and Docker.** This is a local-machine caveat only — `npm ci` remains the correct choice for M7's pipeline and images, where nothing is running and determinism is the point.
+
+Locally, `npm ci` deletes `node_modules` wholesale, which fails on Windows if any process holds a file open — and one will, because the user often has `npm run start:dev` watching. Doing this once left `node_modules` broken mid-session and required repair with `npm install`. If a clean local install is genuinely needed, stop the dev server first. Before killing anything, enumerate command lines (`Get-CimInstance Win32_Process -Filter "Name='node.exe'"`) so stray agent processes can be told apart from the user's dev server — never kill what isn't clearly yours.
+
 Prisma 7 requires a driver adapter — `PrismaService` (`src/prisma/prisma.service.ts`) constructs `PrismaClient` with `@prisma/adapter-pg`. The generator uses `moduleFormat = "cjs"` (see `src/prisma/schema.prisma`) because the default ESM output breaks Nest's CommonJS build — don't remove that line.
 
 ## Testing conventions
@@ -126,6 +148,18 @@ _(Update this section as milestones complete — this is the single source of tr
   - **Testing**: 35 Jest unit tests (`src/**/*.spec.ts`) covering `AuthService`, `OrgsService` branching logic, and `OrgMembershipGuard`/`RolesGuard` — every org-scoped service method has a cross-org-isolation case (e.g. `removeMember`/`updateMemberRole` scoped to the wrong org → `NotFoundException`, not fetch-then-check). 21 Jest e2e tests (`test/app.e2e-spec.ts`, `test/e2e/auth-flow.e2e-spec.ts`) hit the real local Postgres end-to-end: signup/login, `/auth/me`, cross-org 403s, full invite→accept flow, role promotion, last-owner protection. E2E tests clean up their own rows in `afterAll` (unique-per-run email suffix); verified DB is empty after a run.
   - **Infra fixes found along the way**: (1) Prisma 7's generated client uses NodeNext-style `.js`-suffixed relative imports pointing at `.ts` files, which Jest's CommonJS resolver can't follow — fixed with a `moduleNameMapper` (`^(\.{1,2}/.*)\.js$` → `$1`) in both `package.json`'s jest config and `test/jest-e2e.json`. (2) Prisma 7's client engine loads its WASM query compiler via dynamic `import()`, which Jest's CJS sandbox rejects without ESM support — `test:e2e` now runs via `node --experimental-vm-modules node_modules/jest/bin/jest.js` instead of plain `jest`. (3) `bcrypt`'s native bindings can't be `jest.spyOn`'d directly — use `jest.mock('bcrypt')` instead. (4) relaxed `@typescript-eslint/no-unsafe-*` for `**/*.spec.ts` and `test/**/*.ts` — Jest mocks and supertest's `res.body` are inherently loosely typed, and fighting that everywhere added noise without catching real bugs. (5) `start:prod` script pointed at `dist/main` but Nest actually builds to `dist/src/main.js` (sourceRoot is `src`) — fixed.
   - `npm run build`, `npm run lint`, `npm test`, and `npm run test:e2e` are all green.
+- [x] M1.5 — Security & practices hardening pass (audit before starting M2)
+  - Audited M0–M1 against production practices; 18 findings, 7 reproduced against a running instance. Full report: https://claude.ai/code/artifact/e0ce5056-1f9a-4fe9-aa3a-1714a8387b7c
+  - **Centralized error handling** — `src/common/filters/all-exceptions.filter.ts`, registered globally in `main.ts`. Deliberately ONE `@Catch()` filter, not a chain: Nest resolves multiple global filters by first-match and the precedence rules between them are a footgun, so all mapping lives in one place. Maps `P2002`→409, `P2025`→404, `P2003`/`P2014`→400, `PrismaClientValidationError`→400, everything else→500. Preserves ValidationPipe's `message: string[]` array. Logs stack traces only for 5xx. P2002 messages name the *column*, never the submitted value.
+  - **Fixed a real bug this exposed**: `signup` did check-then-insert, so concurrent signups for one email produced `500`s (verified: 6 concurrent → 1×201 + 5×500). Now wrapped in try/catch translating `P2002` to `ConflictException`; the pre-check stays as a fast path but the unique index is the real arbiter. Re-verified: 1×201 + 5×409.
+  - **Rate limiting** — `@nestjs/throttler`. Global 100/60s; `@Throttle` tightens `/auth/login` to 5/60s and `/auth/signup` to 10/60s. `ThrottlerGuard` is registered as `APP_GUARD` **before** `JwtAuthGuard` — APP_GUARD providers run in registration order, so floods are rejected before token verification. Verified: was 20×401/zero 429; now 5×401 then 429.
+  - **Login timing oracle closed** — `validateLocalUser` returned early when no user matched, skipping bcrypt, so unknown emails answered ~21× faster (55.5ms vs 2.6ms) — a trivial account-enumeration oracle that identical error strings do NOT close. Now compares against a module-level `TIMING_EQUALISER_HASH` (built with `bcrypt.hashSync` at `BCRYPT_ROUNDS`, so it stays correct if the cost factor changes). Re-verified at 1.06× — indistinguishable. **Note for future measurement**: the login throttle caps samples at 5, so timing runs need a server restart between the known/unknown samples or the 429s silently become the measurement (this produced a bogus inverted result the first time).
+  - **Config validation** — Joi `validationSchema` in `ConfigModule.forRoot`. `DATABASE_URL`/`REDIS_URL`/`JWT_SECRET` required; `JWT_SECRET` min 32 chars and explicitly `.disallow('dev-secret-change-me')`. A *missing* secret already failed closed (`JwtStrategy requires a secret or key`), but a weak one booted fine — that was the actual risk. The local `.env` secret was rotated to a 64-char random value; `.env.example` now ships empty with generation instructions.
+  - Also applied: `helmet()` (verified `X-Powered-By` gone, HSTS/nosniff/X-Frame-Options present), `forbidNonWhitelisted: true` on ValidationPipe, `app.enableShutdownHooks()`, `@MaxLength(72)` on password (bcrypt silently truncates past 72 bytes), `buildAuthResponse` rebuilds instead of `delete`-ing the caller's object, and removal of an unreachable duplicate `assertNotLastOwner` branch in `removeMember` (which made `requesterUserId` unused — dropped from the signature, controller and 5 unit-test call sites updated).
+  - **`test/e2e/utils/test-app.ts` must mirror `main.ts`** (helmet + pipe + filter). An e2e suite running a different pipe/filter setup than production tests something nobody ships. New `test/e2e/hardening.e2e-spec.ts` covers all of the above — it is a **separate spec file on purpose**: throttler counters are in-memory per app instance, so sharing a file would let one suite exhaust another's budget. Its header documents the per-file request budget; keep that accounting correct when adding cases.
+  - 38 unit + 26 e2e tests green; build and lint clean.
+  - **OpenAPI/Swagger added afterwards** (`@nestjs/swagger`) — this was a genuine gap in the audit, which listed 18 findings and didn't include it. Explicit `@ApiProperty`/`@ApiResponse` decorators rather than the CLI plugin, because the plugin only runs through the Nest CLI build and would make the spec depend on how the app was compiled. `SWAGGER_ENABLED` added as a new env var. Installing it surfaced two high-severity `js-yaml` advisories where `npm audit fix` oscillated between two vulnerable versions — resolved with a **scoped** override pinning `js-yaml@^5.2.3` under `@nestjs/swagger` only (ESLint's own `js-yaml@4.3.1` is already clean and must not be dragged to 5.x). `npm audit` now reports 0 vulnerabilities. See `docs/decisions.md` D-30 and D-31.
+  - **Knowingly deferred** (see artifact for detail): invitation tokens still stored in plaintext and returned by `listInvitations`; duplicate/unbounded invitations; 7-day JWTs with no refresh or revocation; no pagination on list endpoints; CORS unconfigured (will block the frontend); TS not `strict`; shallow health check; no structured logging.
 - [ ] M2 — Document CRUD
 - [ ] M3 — Embedding pipeline
 - [ ] M4 — Semantic search

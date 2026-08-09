@@ -4,6 +4,7 @@ import { ConflictException, UnauthorizedException } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
 import { AuthService } from './auth.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { Prisma } from '../generated/prisma/client';
 import { Role } from '../generated/prisma/enums';
 
 // bcrypt's compare/hash are native bindings and can't be jest.spyOn'd directly.
@@ -104,6 +105,34 @@ describe('AuthService', () => {
       expect(prisma.user.create).not.toHaveBeenCalled();
     });
 
+    // Regression: the pre-check can't stop two concurrent signups racing past it.
+    // The insert that loses used to escape as a 500 instead of a 409.
+    it('translates a unique-constraint race into a 409 rather than a 500', async () => {
+      prisma.user.findUnique.mockResolvedValue(null); // pre-check sees nothing
+      prisma.user.create.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+          code: 'P2002',
+          clientVersion: 'test',
+          meta: { target: ['email'] },
+        }),
+      );
+      (prisma as unknown as Record<string, unknown>).organization = {
+        create: jest.fn(),
+      };
+      (prisma as unknown as Record<string, unknown>).membership = {
+        create: jest.fn(),
+      };
+
+      await expect(
+        service.signup({
+          email: 'alice@example.com',
+          password: 'password123',
+          name: 'Alice',
+          orgName: 'Alice Org',
+        }),
+      ).rejects.toThrow(ConflictException);
+    });
+
     it('never leaks passwordHash in the response, even if a caller passes the raw user through', async () => {
       prisma.user.findUnique.mockResolvedValue(null);
       prisma.user.create.mockResolvedValue(rawUser);
@@ -143,6 +172,33 @@ describe('AuthService', () => {
       await expect(
         service.validateLocalUser('alice@example.com', 'password123'),
       ).rejects.toThrow(UnauthorizedException);
+    });
+
+    // Regression: an early return here skipped bcrypt entirely, making an unknown
+    // email answer ~21x faster than a known one — a measurable enumeration oracle.
+    it('still runs a bcrypt comparison when no user exists, to equalise timing', async () => {
+      prisma.user.findUnique.mockResolvedValue(null);
+      mockedBcryptCompare.mockResolvedValue(false);
+
+      await expect(
+        service.validateLocalUser('nobody@example.com', 'password123'),
+      ).rejects.toThrow(UnauthorizedException);
+
+      expect(mockedBcryptCompare).toHaveBeenCalledTimes(1);
+    });
+
+    it('still runs a bcrypt comparison for an OAuth-only account', async () => {
+      prisma.user.findUnique.mockResolvedValue({
+        ...rawUser,
+        passwordHash: null,
+      });
+      mockedBcryptCompare.mockResolvedValue(false);
+
+      await expect(
+        service.validateLocalUser('alice@example.com', 'password123'),
+      ).rejects.toThrow(UnauthorizedException);
+
+      expect(mockedBcryptCompare).toHaveBeenCalledTimes(1);
     });
 
     it('rejects an incorrect password', async () => {

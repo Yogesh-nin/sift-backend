@@ -120,12 +120,7 @@ export class OrgsService {
     });
   }
 
-  async removeMember(
-    orgId: string,
-    requesterRole: Role,
-    requesterUserId: string,
-    membershipId: string,
-  ) {
+  async removeMember(orgId: string, requesterRole: Role, membershipId: string) {
     const target = await this.prisma.membership.findFirst({
       where: { id: membershipId, orgId },
     });
@@ -137,11 +132,8 @@ export class OrgsService {
       throw new ForbiddenException('Only an owner can remove another owner');
     }
 
+    // Covers both removing someone else and an owner removing themselves.
     if (target.role === Role.OWNER) {
-      await this.assertNotLastOwner(orgId, target.id);
-    }
-
-    if (target.userId === requesterUserId && target.role === Role.OWNER) {
       await this.assertNotLastOwner(orgId, target.id);
     }
 

@@ -184,12 +184,7 @@ describe('OrgsService', () => {
       prisma.membership.findFirst.mockResolvedValue(null);
 
       await expect(
-        service.removeMember(
-          'org-A',
-          Role.OWNER,
-          'user-1',
-          'membership-in-org-B',
-        ),
+        service.removeMember('org-A', Role.OWNER, 'membership-in-org-B'),
       ).rejects.toThrow(NotFoundException);
 
       expect(prisma.membership.findFirst).toHaveBeenCalledWith({
@@ -206,12 +201,7 @@ describe('OrgsService', () => {
         role: Role.MEMBER,
       });
 
-      await service.removeMember(
-        'org-A',
-        Role.ADMIN,
-        'admin-user',
-        'membership-1',
-      );
+      await service.removeMember('org-A', Role.ADMIN, 'membership-1');
 
       expect(prisma.membership.delete).toHaveBeenCalledWith({
         where: { id: 'membership-1' },
@@ -227,7 +217,7 @@ describe('OrgsService', () => {
       });
 
       await expect(
-        service.removeMember('org-A', Role.ADMIN, 'admin-user', 'membership-1'),
+        service.removeMember('org-A', Role.ADMIN, 'membership-1'),
       ).rejects.toThrow(ForbiddenException);
       expect(prisma.membership.delete).not.toHaveBeenCalled();
     });
@@ -242,7 +232,7 @@ describe('OrgsService', () => {
       prisma.membership.count.mockResolvedValue(0); // no other owners
 
       await expect(
-        service.removeMember('org-A', Role.OWNER, 'owner-user', 'membership-1'),
+        service.removeMember('org-A', Role.OWNER, 'membership-1'),
       ).rejects.toThrow(BadRequestException);
       expect(prisma.membership.delete).not.toHaveBeenCalled();
     });
@@ -256,12 +246,7 @@ describe('OrgsService', () => {
       });
       prisma.membership.count.mockResolvedValue(1); // one other owner exists
 
-      await service.removeMember(
-        'org-A',
-        Role.OWNER,
-        'someone-else',
-        'membership-1',
-      );
+      await service.removeMember('org-A', Role.OWNER, 'membership-1');
 
       expect(prisma.membership.delete).toHaveBeenCalledWith({
         where: { id: 'membership-1' },

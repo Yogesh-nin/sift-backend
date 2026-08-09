@@ -40,6 +40,9 @@ problem (keeping documents and their embeddings in sync across two systems). Kee
 vectors in the same Postgres instance means a document and its chunks can be written in
 one transaction, and retrieval is a plain SQL join away from the metadata it needs.
 
+Every other non-obvious choice — and what each one cost — is recorded in
+[`docs/decisions.md`](docs/decisions.md).
+
 ---
 
 ## Architecture
@@ -72,6 +75,25 @@ membership changes taking effect immediately rather than whenever a token happen
 expire. It also keeps the "org switcher" trivial for the frontend — switching orgs
 means calling a different `:orgId`, not re-issuing a token.
 
+### Hardening
+
+Beyond the tenancy model, the request path is protected by a few deliberate choices:
+
+- **One global exception filter** maps Prisma error codes to correct HTTP statuses
+  (`P2002` → 409, `P2025` → 404) and returns a single `{ statusCode, message, error }`
+  envelope. It is one catch-all rather than a chain, because Nest resolves multiple
+  global filters by first match and the precedence between them is easy to get wrong.
+- **Rate limiting** is tightest where it matters: 5 login attempts per minute against a
+  global ceiling of 100. The throttle guard runs *before* JWT verification, so a flood
+  costs nothing to reject.
+- **Login is constant-time across outcomes.** An unknown email still performs a bcrypt
+  comparison against a dummy hash, so response latency cannot be used to enumerate
+  registered accounts — matching error messages alone do not achieve this.
+- **Configuration is validated at boot**, so a weak or placeholder signing secret is
+  a startup failure rather than a silent production vulnerability.
+- `helmet` for security headers, and `forbidNonWhitelisted` so unexpected request
+  fields are rejected instead of quietly dropped.
+
 ### Roles
 
 | Role | Capabilities |
@@ -102,16 +124,25 @@ Organization ──< Membership >── User
 
 ### Prerequisites
 
-- Node.js 20+
+- **Node.js 24.x** — pinned in `.nvmrc` and enforced by `engines` in `package.json`
 - Docker (or a local PostgreSQL 16+ with the `pgvector` extension available)
 
-### 1. Install dependencies
+### 1. Match the Node version
+
+```bash
+nvm use          # reads .nvmrc; `nvm install` first if you don't have 24.x
+```
+
+`engine-strict=true` is set in `.npmrc`, so `npm install` fails outright on the wrong
+major version rather than letting a subtle incompatibility surface at runtime.
+
+### 2. Install dependencies
 
 ```bash
 npm install
 ```
 
-### 2. Start Postgres and Redis
+### 3. Start Postgres and Redis
 
 ```bash
 docker compose up -d
@@ -130,7 +161,7 @@ Using Docker avoids all of this.
 
 </details>
 
-### 3. Configure environment
+### 4. Configure environment
 
 ```bash
 cp .env.example .env
@@ -143,7 +174,7 @@ Then fill it in:
 | `DATABASE_URL` | Postgres connection string |
 | `REDIS_URL` | Redis connection string (BullMQ) |
 | `GEMINI_API_KEY` | Gemini API key — embeddings and chat |
-| `JWT_SECRET` | Signing secret for access tokens |
+| `JWT_SECRET` | Signing secret for access tokens — min 32 chars, generate with `openssl rand -base64 48` |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth credentials (optional) |
 | `GOOGLE_CALLBACK_URL` | OAuth redirect URI (optional; defaults to `http://localhost:3000/api/v1/auth/google/callback`) |
 
@@ -157,9 +188,13 @@ REDIS_URL="redis://localhost:6379"
 Google OAuth is optional — the app boots without it, and only the `/auth/google`
 routes are affected.
 
+These values are validated at startup. A missing `DATABASE_URL`, or a `JWT_SECRET`
+that is too short or still set to the placeholder, stops the app with an explicit
+message rather than failing later at the first request that needs it.
+
 > `.env` is gitignored. Never commit real credentials.
 
-### 4. Apply migrations
+### 5. Apply migrations
 
 ```bash
 npx prisma migrate deploy   # apply existing migrations
@@ -168,7 +203,7 @@ npx prisma generate         # regenerate the client (outputs to src/generated/pr
 
 Use `npx prisma migrate dev` only when authoring a *new* migration.
 
-### 5. Run
+### 6. Run
 
 ```bash
 npm run start:dev
@@ -181,9 +216,18 @@ curl http://localhost:3000/api/v1/health
 # {"status":"ok"}
 ```
 
+Then open **http://localhost:3000/docs** for interactive API documentation.
+
 ---
 
 ## API
+
+**Interactive docs: `http://localhost:3000/docs`** (OpenAPI spec at `/docs-json`). Use the
+**Authorize** button to paste a token from signup/login and the docs become a working client.
+
+Docs are served automatically outside production. In production they require
+`SWAGGER_ENABLED=true`, since they enumerate the API's attack surface — reasonable to switch on for
+a public demo, but it should be a deliberate choice.
 
 All routes are prefixed with `/api/v1`. Every route requires a
 `Authorization: Bearer <token>` header unless marked **public**.
@@ -281,6 +325,7 @@ test/
   e2e/          end-to-end specs
 docs/
   roadmap.md    full requirements and milestone plan
+  decisions.md  every non-obvious choice, with rationale and trade-offs
 ```
 
 ---
