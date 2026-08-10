@@ -1,61 +1,105 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
+  Param,
   Post,
   Req,
+  Res,
   UseGuards,
 } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
+import { ConfigService } from '@nestjs/config';
 import { Throttle } from '@nestjs/throttler';
 import {
   ApiBearerAuth,
   ApiBody,
   ApiOperation,
+  ApiParam,
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import { AuthService } from './auth.service';
 import { SignupDto } from './dto/signup.dto';
 import { LoginDto } from './dto/login.dto';
-import { AuthResponseDto, CurrentUserDto } from './dto/auth-response.dto';
+import { RefreshTokenDto } from './dto/refresh-token.dto';
+import {
+  AuthResponseDto,
+  CurrentUserDto,
+  LogoutAllResponseDto,
+  SessionDto,
+} from './dto/auth-response.dto';
+import type { DeviceContext } from './refresh-token.service';
 import { ErrorResponseDto } from '../common/dto/error-response.dto';
 import { Public } from '../common/decorators/public.decorator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import type { AuthenticatedUser } from '../common/types/request-context';
 import { SafeUser } from './types/safe-user';
 
+/**
+ * Best-effort device fingerprint for the session listing.
+ *
+ * Both values are client-controlled and neither is trusted for anything: the
+ * User-Agent is whatever the client claims, and `req.ip` is the socket address unless
+ * `TRUST_PROXY` is configured (see main.ts) — behind a load balancer without it, every
+ * session would show the balancer's address. They exist so a human can recognise their
+ * own devices, not as evidence.
+ */
+function deviceOf(req: Request): DeviceContext {
+  return { userAgent: req.get('user-agent'), ipAddress: req.ip };
+}
+
 @ApiTags('auth')
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly config: ConfigService,
+  ) {}
 
   // Unauthenticated account creation — capped well below the global ceiling.
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Public()
   @Post('signup')
   @ApiOperation({
-    summary: 'Create an account and its first organization',
+    summary:
+      'Create an account — either founding an organization or joining one',
     description:
-      'Creates the user, creates an organization, and makes the user its OWNER — all in one transaction. Rate limited to 10 requests per minute.',
+      'Two shapes, distinguished by `invitationToken`.\n\n' +
+      '**With `orgName`** — creates the user, creates an organization, and makes them its OWNER.\n\n' +
+      '**With `invitationToken`** — creates the user and joins the inviting organization at the invited role, creating no organization of their own. The token must have been issued to the same email.\n\n' +
+      'Both run in a single transaction. Rate limited to 10 requests per minute.',
   })
   @ApiResponse({ status: 201, type: AuthResponseDto })
   @ApiResponse({
     status: 400,
-    description: 'Validation failed, or the body contained unknown properties.',
+    description:
+      'Validation failed, unknown properties present, both `orgName` and `invitationToken` supplied, or the invitation has expired.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 403,
+    description: 'Invitation was issued to a different email address.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'No invitation matches that token.',
     type: ErrorResponseDto,
   })
   @ApiResponse({
     status: 409,
-    description: 'Email already registered.',
+    description:
+      'Email already registered, or the invitation was already used.',
     type: ErrorResponseDto,
   })
   @ApiResponse({ status: 429, description: 'Rate limit exceeded.' })
-  signup(@Body() dto: SignupDto) {
-    return this.authService.signup(dto);
+  signup(@Body() dto: SignupDto, @Req() req: Request) {
+    return this.authService.signup(dto, deviceOf(req));
   }
 
   // The brute-force target. bcrypt makes each attempt ~55ms, which slows an
@@ -80,7 +124,10 @@ export class AuthController {
   @ApiResponse({ status: 429, description: 'Rate limit exceeded.' })
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- LoginDto param exists purely so ValidationPipe validates the body; passport-local reads req.body directly
   login(@Req() req: Request, @Body() dto: LoginDto) {
-    return this.authService.login(req.user as unknown as SafeUser);
+    return this.authService.login(
+      req.user as unknown as SafeUser,
+      deviceOf(req),
+    );
   }
 
   @Public()
@@ -99,10 +146,143 @@ export class AuthController {
   @Public()
   @UseGuards(AuthGuard('google'))
   @Get('google/callback')
-  @ApiOperation({ summary: 'Google OAuth callback' })
+  @ApiOperation({
+    summary: 'Google OAuth callback',
+    description:
+      'Google redirects the *browser* here, so the response has to be a redirect the browser can follow — not JSON, which would leave the user staring at a raw token on the API origin.\n\n' +
+      'Redirects to `FRONTEND_URL/auth/callback#accessToken=<jwt>&refreshToken=<token>&expiresIn=<seconds>`. The tokens ride in the URL **fragment** rather than the query string because fragments are never sent to a server: they stay out of access logs, proxy logs, and the `Referer` header. The frontend page reads them with JS and immediately strips them from history.',
+  })
+  @ApiResponse({ status: 302, description: 'Redirect to the frontend.' })
+  async googleCallback(@Req() req: Request, @Res() res: Response) {
+    const { accessToken, refreshToken, expiresIn } =
+      await this.authService.login(
+        req.user as unknown as SafeUser,
+        deviceOf(req),
+      );
+    const frontendUrl =
+      this.config.get<string>('FRONTEND_URL') || 'http://localhost:3001';
+
+    const fragment = new URLSearchParams({
+      accessToken,
+      refreshToken,
+      expiresIn: String(expiresIn),
+    });
+    res.redirect(`${frontendUrl}/auth/callback#${fragment.toString()}`);
+  }
+
+  /**
+   * Deliberately @Public: the whole point is to be callable once the access token has
+   * expired, and requiring a live one would make the endpoint useless exactly when it
+   * is needed. The refresh token in the body is the credential.
+   */
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @Public()
+  @HttpCode(HttpStatus.OK)
+  @Post('refresh')
+  @ApiOperation({
+    summary: 'Exchange a refresh token for a new access + refresh pair',
+    description:
+      'Call this when the access token is about to expire (`expiresIn` seconds after issue) or after a `401`.\n\n' +
+      '**Rotation.** The presented token is consumed and a new one returned — store it, because the old one is dead. ' +
+      'Presenting a spent token is treated as evidence it leaked: that session is revoked entirely and the client must log in again. ' +
+      'Other devices are unaffected, since each login starts its own token family.\n\n' +
+      'Rate limited to 20 requests per minute.',
+  })
+  @ApiBody({ type: RefreshTokenDto })
   @ApiResponse({ status: 200, type: AuthResponseDto })
-  googleCallback(@Req() req: Request) {
-    return this.authService.login(req.user as unknown as SafeUser);
+  @ApiResponse({
+    status: 401,
+    description:
+      'Unknown, expired, already-used, or revoked refresh token. All four answer identically — the client should log in again.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({ status: 429, description: 'Rate limit exceeded.' })
+  refresh(@Body() dto: RefreshTokenDto, @Req() req: Request) {
+    return this.authService.refresh(dto.refreshToken, deviceOf(req));
+  }
+
+  @Public()
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Post('logout')
+  @ApiOperation({
+    summary: 'End the session a refresh token belongs to',
+    description:
+      'Revokes the presented token and everything rotated from it.\n\n' +
+      'Always `204`, whether or not the token existed — a public endpoint that answered differently would be a token oracle.\n\n' +
+      'The access token issued alongside it is stateless and stays valid until it expires (at most `expiresIn` seconds), which is why that lifetime is short.',
+  })
+  @ApiBody({ type: RefreshTokenDto })
+  @ApiResponse({ status: 204, description: 'Session ended, or never existed.' })
+  async logout(@Body() dto: RefreshTokenDto) {
+    await this.authService.logout(dto.refreshToken);
+  }
+
+  @Post('logout-all')
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth('bearer')
+  @ApiOperation({
+    summary: 'End every session for the authenticated user',
+    description:
+      'The "sign out everywhere" button, and the remedy after a suspected compromise. Requires a valid access token, so it cannot be used to log someone else out.\n\n' +
+      'Unlike ending a single session, this takes effect **immediately**: it stamps a revocation instant on the account, and access tokens issued before it are rejected on their next request — including the one that made this call.',
+  })
+  @ApiResponse({ status: 200, type: LogoutAllResponseDto })
+  @ApiResponse({
+    status: 401,
+    description: 'Missing, expired, or invalid token.',
+    type: ErrorResponseDto,
+  })
+  logoutAll(@CurrentUser() user: AuthenticatedUser) {
+    return this.authService.logoutAll(user.id);
+  }
+
+  @Get('sessions')
+  @ApiBearerAuth('bearer')
+  @ApiOperation({
+    summary: 'List the live sessions on the account',
+    description:
+      'One entry per device that is currently logged in, newest activity first, with `current: true` on the session making the request.\n\n' +
+      'Device details are captured from the `User-Agent` and client IP at each refresh. Both are client-supplied — useful for recognising a device, not proof of one.',
+  })
+  @ApiResponse({ status: 200, type: [SessionDto] })
+  @ApiResponse({
+    status: 401,
+    description: 'Missing, expired, or invalid token.',
+    type: ErrorResponseDto,
+  })
+  sessions(@CurrentUser() user: AuthenticatedUser) {
+    return this.authService.listSessions(user);
+  }
+
+  @Delete('sessions/:sessionId')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiBearerAuth('bearer')
+  @ApiOperation({
+    summary: 'End one session — "log out that device"',
+    description:
+      "Revokes the named session. Only the caller's own sessions are visible: an id belonging to another account is indistinguishable from one that does not exist.\n\n" +
+      'That device stops being able to refresh straight away, but an access token it already holds keeps working until it expires (at most `expiresIn` seconds). Use `POST /auth/logout-all` when the tail matters.',
+  })
+  @ApiParam({
+    name: 'sessionId',
+    description: 'The `id` from GET /auth/sessions.',
+  })
+  @ApiResponse({ status: 204, description: 'Session ended.' })
+  @ApiResponse({
+    status: 401,
+    description: 'Missing, expired, or invalid token.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'No such active session on this account.',
+    type: ErrorResponseDto,
+  })
+  async revokeSession(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('sessionId') sessionId: string,
+  ) {
+    await this.authService.revokeSession(user.id, sessionId);
   }
 
   @Get('me')

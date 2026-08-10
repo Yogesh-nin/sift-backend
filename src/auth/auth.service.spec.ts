@@ -1,8 +1,15 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { JwtService } from '@nestjs/jwt';
-import { ConflictException, UnauthorizedException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import { AuthService } from './auth.service';
+import { RefreshTokenService } from './refresh-token.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma } from '../generated/prisma/client';
 import { Role } from '../generated/prisma/enums';
@@ -19,9 +26,21 @@ describe('AuthService', () => {
       create: jest.Mock;
       update: jest.Mock;
     };
+    invitation: {
+      findUnique: jest.Mock;
+      update: jest.Mock;
+    };
     $transaction: jest.Mock;
   };
   let jwt: { sign: jest.Mock };
+  let refreshTokens: {
+    issueForNewSession: jest.Mock;
+    rotate: jest.Mock;
+    revokeSessionByToken: jest.Mock;
+    revokeAllForUser: jest.Mock;
+    listSessions: jest.Mock;
+    revokeSession: jest.Mock;
+  };
 
   const rawUser = {
     id: 'user-1',
@@ -40,17 +59,35 @@ describe('AuthService', () => {
         create: jest.fn(),
         update: jest.fn(),
       },
+      invitation: {
+        findUnique: jest.fn(),
+        update: jest.fn(),
+      },
       // Simulates an interactive transaction by invoking the callback with
       // the same mock client — good enough for unit-testing branching logic.
       $transaction: jest.fn((cb: (tx: unknown) => unknown) => cb(prisma)),
     };
     jwt = { sign: jest.fn().mockReturnValue('signed.jwt.token') };
+    refreshTokens = {
+      issueForNewSession: jest.fn().mockResolvedValue({
+        token: 'refresh-token-1',
+        expiresAt: new Date(Date.now() + 86_400_000),
+        familyId: 'family-1',
+      }),
+      rotate: jest.fn(),
+      revokeSessionByToken: jest.fn().mockResolvedValue(undefined),
+      revokeAllForUser: jest.fn().mockResolvedValue(0),
+      listSessions: jest.fn().mockResolvedValue([]),
+      revokeSession: jest.fn().mockResolvedValue(undefined),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         AuthService,
         { provide: PrismaService, useValue: prisma },
         { provide: JwtService, useValue: jwt },
+        { provide: RefreshTokenService, useValue: refreshTokens },
+        { provide: ConfigService, useValue: { get: () => 900 } },
       ],
     }).compile();
 
@@ -105,6 +142,99 @@ describe('AuthService', () => {
       expect(prisma.user.create).not.toHaveBeenCalled();
     });
 
+    describe('through an invitation', () => {
+      const invitation = {
+        id: 'invite-1',
+        orgId: 'org-inviting',
+        email: 'carol@example.com',
+        role: Role.ADMIN,
+        token: 'tok-1',
+        acceptedAt: null as Date | null,
+        expiresAt: new Date(Date.now() + 60_000),
+      };
+
+      const invitedUser = { ...rawUser, id: 'user-9', email: invitation.email };
+
+      it('joins the inviting org at the invited role and creates no org', async () => {
+        prisma.user.findUnique.mockResolvedValue(null);
+        prisma.user.create.mockResolvedValue(invitedUser);
+        prisma.invitation.findUnique.mockResolvedValue(invitation);
+        const organization = { create: jest.fn() };
+        const membership = { create: jest.fn().mockResolvedValue({}) };
+        (prisma as unknown as Record<string, unknown>).organization =
+          organization;
+        (prisma as unknown as Record<string, unknown>).membership = membership;
+
+        await service.signup({
+          email: invitation.email,
+          password: 'password123',
+          name: 'Carol',
+          invitationToken: 'tok-1',
+        });
+
+        // The point of the flow: no throwaway organization.
+        expect(organization.create).not.toHaveBeenCalled();
+        expect(membership.create).toHaveBeenCalledWith({
+          data: {
+            userId: 'user-9',
+            orgId: 'org-inviting',
+            role: Role.ADMIN,
+          },
+        });
+        // Single-use: the invitation is consumed in the same transaction.
+        expect(prisma.invitation.update).toHaveBeenCalledWith(
+          expect.objectContaining({ where: { id: 'invite-1' } }),
+        );
+      });
+
+      it('rejects a token issued to a different email', async () => {
+        prisma.user.findUnique.mockResolvedValue(null);
+        prisma.invitation.findUnique.mockResolvedValue(invitation);
+
+        await expect(
+          service.signup({
+            email: 'impostor@example.com',
+            password: 'password123',
+            name: 'Impostor',
+            invitationToken: 'tok-1',
+          }),
+        ).rejects.toThrow(ForbiddenException);
+        expect(prisma.user.create).not.toHaveBeenCalled();
+      });
+
+      it('rejects an expired token', async () => {
+        prisma.user.findUnique.mockResolvedValue(null);
+        prisma.invitation.findUnique.mockResolvedValue({
+          ...invitation,
+          expiresAt: new Date(Date.now() - 60_000),
+        });
+
+        await expect(
+          service.signup({
+            email: invitation.email,
+            password: 'password123',
+            name: 'Carol',
+            invitationToken: 'tok-1',
+          }),
+        ).rejects.toThrow(BadRequestException);
+        expect(prisma.user.create).not.toHaveBeenCalled();
+      });
+
+      it('rejects supplying both orgName and invitationToken', async () => {
+        await expect(
+          service.signup({
+            email: invitation.email,
+            password: 'password123',
+            name: 'Carol',
+            orgName: 'Sneaky Org',
+            invitationToken: 'tok-1',
+          }),
+        ).rejects.toThrow(BadRequestException);
+        // Rejected before any lookup — nothing was touched.
+        expect(prisma.user.findUnique).not.toHaveBeenCalled();
+      });
+    });
+
     // Regression: the pre-check can't stop two concurrent signups racing past it.
     // The insert that loses used to escape as a 500 instead of a 409.
     it('translates a unique-constraint race into a 409 rather than a 500', async () => {
@@ -151,6 +281,151 @@ describe('AuthService', () => {
       });
 
       expect(result.user).not.toHaveProperty('passwordHash');
+    });
+
+    it('issues a refresh token alongside the access token', async () => {
+      prisma.user.findUnique.mockResolvedValue(null);
+      prisma.user.create.mockResolvedValue(rawUser);
+      (prisma as unknown as Record<string, unknown>).organization = {
+        create: jest.fn().mockResolvedValue({ id: 'org-1' }),
+      };
+      (prisma as unknown as Record<string, unknown>).membership = {
+        create: jest.fn().mockResolvedValue({}),
+      };
+
+      const result = await service.signup({
+        email: 'alice@example.com',
+        password: 'password123',
+        name: 'Alice',
+        orgName: 'Alice Org',
+      });
+
+      expect(result).toMatchObject({
+        accessToken: 'signed.jwt.token',
+        refreshToken: 'refresh-token-1',
+        expiresIn: 900,
+      });
+      // A signup is a new session, not a continuation of one.
+      expect(refreshTokens.issueForNewSession).toHaveBeenCalledWith(
+        rawUser.id,
+        expect.anything(),
+      );
+    });
+  });
+
+  describe('refresh', () => {
+    it('returns a new pair for a valid refresh token', async () => {
+      refreshTokens.rotate.mockResolvedValue({
+        userId: rawUser.id,
+        token: 'refresh-token-2',
+        expiresAt: new Date(),
+        familyId: 'family-1',
+      });
+      prisma.user.findUnique.mockResolvedValue(rawUser);
+
+      const result = await service.refresh('refresh-token-1');
+
+      expect(result.refreshToken).toBe('refresh-token-2');
+      expect(result.accessToken).toBe('signed.jwt.token');
+      expect(result.user).not.toHaveProperty('passwordHash');
+      // Rotation must not start a new family — that would leave the old chain live.
+      expect(refreshTokens.issueForNewSession).not.toHaveBeenCalled();
+    });
+
+    it('propagates rejection of an invalid token without minting anything', async () => {
+      refreshTokens.rotate.mockRejectedValue(
+        new UnauthorizedException('Invalid or expired refresh token'),
+      );
+
+      await expect(service.refresh('bogus')).rejects.toThrow(
+        UnauthorizedException,
+      );
+      expect(jwt.sign).not.toHaveBeenCalled();
+    });
+
+    // The token row cascades away with the user, so this is a race rather than a
+    // normal path — but issuing an access token for a deleted account would be worse.
+    it('fails closed and revokes everything if the user vanished mid-rotation', async () => {
+      refreshTokens.rotate.mockResolvedValue({
+        userId: rawUser.id,
+        token: 'refresh-token-2',
+        expiresAt: new Date(),
+        familyId: 'family-1',
+      });
+      prisma.user.findUnique.mockResolvedValue(null);
+
+      await expect(service.refresh('refresh-token-1')).rejects.toThrow(
+        UnauthorizedException,
+      );
+      expect(refreshTokens.revokeAllForUser).toHaveBeenCalledWith(rawUser.id);
+      expect(jwt.sign).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('logout', () => {
+    it('revokes the presented session', async () => {
+      await service.logout('refresh-token-1');
+
+      expect(refreshTokens.revokeSessionByToken).toHaveBeenCalledWith(
+        'refresh-token-1',
+      );
+    });
+
+    it('reports how many sessions logout-all ended', async () => {
+      refreshTokens.revokeAllForUser.mockResolvedValue(3);
+
+      await expect(service.logoutAll(rawUser.id)).resolves.toEqual({
+        revokedSessions: 3,
+      });
+      expect(refreshTokens.revokeAllForUser).toHaveBeenCalledWith(rawUser.id);
+    });
+
+    // Revoking refresh tokens alone would leave issued access tokens working for up
+    // to their full lifetime; the epoch is what makes "everywhere" mean "now".
+    it('stamps a revocation epoch so existing access tokens die immediately', async () => {
+      await service.logoutAll(rawUser.id);
+
+      expect(prisma.user.update).toHaveBeenCalledWith({
+        where: { id: rawUser.id },
+        data: { sessionsRevokedAt: expect.any(Date) },
+      });
+    });
+  });
+
+  describe('sessions', () => {
+    it('marks the session the request was made from', async () => {
+      refreshTokens.listSessions.mockResolvedValue([
+        { id: 'family-1' },
+        { id: 'family-2' },
+      ]);
+
+      const sessions = await service.listSessions({
+        id: rawUser.id,
+        email: rawUser.email,
+        sessionId: 'family-2',
+      });
+
+      expect(sessions.map((s) => s.current)).toEqual([false, true]);
+    });
+
+    it('marks nothing current when the token predates session ids', async () => {
+      refreshTokens.listSessions.mockResolvedValue([{ id: 'family-1' }]);
+
+      const sessions = await service.listSessions({
+        id: rawUser.id,
+        email: rawUser.email,
+      });
+
+      expect(sessions[0].current).toBe(false);
+    });
+
+    it('passes the caller id through so revocation is scoped to their own sessions', async () => {
+      await service.revokeSession(rawUser.id, 'family-9');
+
+      expect(refreshTokens.revokeSession).toHaveBeenCalledWith(
+        rawUser.id,
+        'family-9',
+      );
     });
   });
 

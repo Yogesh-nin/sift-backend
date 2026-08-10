@@ -5,6 +5,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
+import { setupTrustProxy } from './common/trust-proxy';
 
 /**
  * Mounts OpenAPI docs at /docs (JSON at /docs-json).
@@ -47,12 +48,41 @@ function setupSwagger(app: INestApplication): void {
   });
 }
 
+/**
+ * Browser clients live on a different origin (the frontend is on :3001), so
+ * every fetch from them is cross-origin and dies at the preflight without this.
+ *
+ * The allowlist is explicit rather than `origin: true`: the access token is
+ * returned in the response body and stored in localStorage, so a permissive
+ * origin would let any site read authenticated responses. `credentials` stays
+ * off for the same reason — nothing here rides on cookies.
+ */
+function setupCors(app: INestApplication, config: ConfigService): void {
+  const origins = (config.get<string>('CORS_ORIGINS') ?? '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+
+  app.enableCors({
+    origin: origins.length > 0 ? origins : ['http://localhost:3001'],
+    methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    credentials: false,
+    maxAge: 86_400,
+  });
+}
+
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
   const config = app.get(ConfigService);
 
+  // Must precede anything that reads req.ip — the throttler and session recording.
+  setupTrustProxy(app, config);
+
   // Security headers, and drop the X-Powered-By framework fingerprint.
   app.use(helmet());
+
+  setupCors(app, config);
 
   app.setGlobalPrefix('api/v1');
   app.useGlobalPipes(

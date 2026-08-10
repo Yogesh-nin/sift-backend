@@ -7,6 +7,8 @@ import { AuthService } from './auth.service';
 import { LocalStrategy } from './strategies/local.strategy';
 import { JwtStrategy } from './strategies/jwt.strategy';
 import { GoogleStrategy } from './strategies/google.strategy';
+import { RefreshTokenService } from './refresh-token.service';
+import { accessTokenTtlSeconds } from './auth.constants';
 
 @Module({
   imports: [
@@ -16,12 +18,21 @@ import { GoogleStrategy } from './strategies/google.strategy';
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
         secret: config.get<string>('JWT_SECRET'),
-        signOptions: { expiresIn: '7d' },
+        // Minutes, not the week this used to be. Access tokens cannot be revoked —
+        // JwtStrategy's user lookup is the only live check — so the refresh token is
+        // what carries the long session, and it *is* revocable.
+        signOptions: { expiresIn: accessTokenTtlSeconds(config) },
       }),
     }),
   ],
   controllers: [AuthController],
-  providers: [AuthService, LocalStrategy, JwtStrategy, GoogleStrategy],
-  exports: [AuthService],
+  providers: [
+    AuthService,
+    RefreshTokenService,
+    LocalStrategy,
+    JwtStrategy,
+    GoogleStrategy,
+  ],
+  exports: [AuthService, RefreshTokenService],
 })
 export class AuthModule {}

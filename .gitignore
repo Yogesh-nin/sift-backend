@@ -50,3 +50,7 @@ lerna-debug.log*
 # local agent/editor tooling
 .claude/
 skills-lock.json
+
+
+# Docs
+docs/decisions.md

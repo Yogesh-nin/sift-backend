@@ -6,6 +6,17 @@ import { PrismaService } from '../../src/prisma/prisma.service';
 
 const PASSWORD = 'password123';
 
+/**
+ * Request budget for this file — signup is throttled to 10/min, login to 5/min,
+ * and the throttler's counters are per app instance (so per spec file).
+ *
+ *   signup : 8  (alice, alice-duplicate, bob, dave, both-rejected, carol-via-invite,
+ *                impostor, unknown-token)          -> 2 spare
+ *   login  : 2                                     -> 3 spare
+ *
+ * Adding cases here means re-checking those counts, or a test fails with 429 and
+ * looks like a real bug.
+ */
 describe('Auth & multi-tenancy (e2e)', () => {
   let app: INestApplication<App>;
   let server: App;
@@ -159,6 +170,7 @@ describe('Auth & multi-tenancy (e2e)', () => {
     let inviteToken: string;
     let carolToken: string;
     let carolMembershipId: string;
+    let daveInviteToken: string;
 
     beforeAll(async () => {
       const res = await request(server)
@@ -200,39 +212,79 @@ describe('Auth & multi-tenancy (e2e)', () => {
         .expect(403);
     });
 
-    it('lets the invited user accept once they sign up', async () => {
+    it('rejects supplying both orgName and invitationToken', async () => {
+      await request(server)
+        .post('/api/v1/auth/signup')
+        .send({
+          email: `both-${suffix}@example.com`,
+          password: PASSWORD,
+          name: 'Both',
+          orgName: 'Should Not Be Created',
+          invitationToken: inviteToken,
+        })
+        .expect(400);
+    });
+
+    it('signs the invited user straight into the inviting org, creating no org of their own', async () => {
       const signup = await request(server)
         .post('/api/v1/auth/signup')
         .send({
           email: emails.carol,
           password: PASSWORD,
           name: 'Carol',
-          orgName: `Carol Org ${suffix}`,
-        });
-      carolToken = signup.body.accessToken;
-
-      await request(server)
-        .post('/api/v1/orgs/invitations/accept')
-        .set('Authorization', `Bearer ${carolToken}`)
-        .send({ token: inviteToken })
+          invitationToken: inviteToken,
+        })
         .expect(201);
+      carolToken = signup.body.accessToken;
 
       const orgs = await request(server)
         .get('/api/v1/orgs')
         .set('Authorization', `Bearer ${carolToken}`)
         .expect(200);
-      const aliceOrgMembership = orgs.body.find(
-        (org: { id: string }) => org.id === aliceOrgId,
-      );
-      expect(aliceOrgMembership.role).toBe('MEMBER');
+
+      // The whole point of the invite flow: exactly one org, the inviter's, and
+      // no throwaway organization created as a side effect of signing up.
+      expect(orgs.body).toHaveLength(1);
+      expect(orgs.body[0].id).toBe(aliceOrgId);
+      expect(orgs.body[0].role).toBe('MEMBER');
     });
 
-    it('rejects re-accepting an already-accepted invite', async () => {
+    it('consumes the invitation, so the same token cannot be reused', async () => {
       await request(server)
         .post('/api/v1/orgs/invitations/accept')
         .set('Authorization', `Bearer ${carolToken}`)
         .send({ token: inviteToken })
         .expect(409);
+    });
+
+    it('rejects signing up with a token issued to a different email', async () => {
+      const res = await request(server)
+        .post(`/api/v1/orgs/${aliceOrgId}/invitations`)
+        .set('Authorization', `Bearer ${aliceToken}`)
+        .send({ email: `intended-${suffix}@example.com`, role: 'MEMBER' })
+        .expect(201);
+
+      await request(server)
+        .post('/api/v1/auth/signup')
+        .send({
+          email: `impostor-${suffix}@example.com`,
+          password: PASSWORD,
+          name: 'Impostor',
+          invitationToken: res.body.token,
+        })
+        .expect(403);
+    });
+
+    it('rejects signing up with an unknown invitation token', async () => {
+      await request(server)
+        .post('/api/v1/auth/signup')
+        .send({
+          email: `nosuch-${suffix}@example.com`,
+          password: PASSWORD,
+          name: 'No Such',
+          invitationToken: 'definitely-not-a-real-token',
+        })
+        .expect(404);
     });
 
     it('forbids a MEMBER from inviting others', async () => {
@@ -261,11 +313,46 @@ describe('Auth & multi-tenancy (e2e)', () => {
     });
 
     it('now lets Carol (ADMIN) invite others', async () => {
-      await request(server)
+      const res = await request(server)
         .post(`/api/v1/orgs/${aliceOrgId}/invitations`)
         .set('Authorization', `Bearer ${carolToken}`)
         .send({ email: emails.dave, role: 'MEMBER' })
         .expect(201);
+      daveInviteToken = res.body.token;
+    });
+
+    // Dave already owns his own org. Accepting adds a SECOND membership rather than
+    // replacing or conflicting with the first — one account, many orgs, independent
+    // roles in each. This is what makes keeping org context out of the JWT necessary.
+    it('lets an already-registered user join a second org, keeping their first', async () => {
+      await request(server)
+        .post('/api/v1/orgs/invitations/accept')
+        .set('Authorization', `Bearer ${daveToken}`)
+        .send({ token: daveInviteToken })
+        .expect(201);
+
+      const orgs = await request(server)
+        .get('/api/v1/orgs')
+        .set('Authorization', `Bearer ${daveToken}`)
+        .expect(200);
+
+      expect(orgs.body).toHaveLength(2);
+      const own = orgs.body.find((o: { name: string }) =>
+        o.name.startsWith('Dave Org'),
+      );
+      const invited = orgs.body.find(
+        (o: { id: string }) => o.id === aliceOrgId,
+      );
+      expect(own.role).toBe('OWNER'); // unchanged in his own org
+      expect(invited.role).toBe('MEMBER'); // and only a MEMBER in Alice's
+    });
+
+    it('refuses to invite someone who is already a member', async () => {
+      await request(server)
+        .post(`/api/v1/orgs/${aliceOrgId}/invitations`)
+        .set('Authorization', `Bearer ${aliceToken}`)
+        .send({ email: emails.dave, role: 'ADMIN' })
+        .expect(409);
     });
 
     it('still forbids an ADMIN (non-OWNER) from changing roles', async () => {

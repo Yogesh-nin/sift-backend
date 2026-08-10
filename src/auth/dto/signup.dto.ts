@@ -1,6 +1,22 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { IsEmail, IsString, MaxLength, MinLength } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import {
+  IsEmail,
+  IsOptional,
+  IsString,
+  MaxLength,
+  MinLength,
+  ValidateIf,
+} from 'class-validator';
 
+/**
+ * Signup has two shapes, distinguished by whether an invitation token is present:
+ *
+ *   without token — create a new organization and become its OWNER (`orgName` required)
+ *   with token    — join the inviting organization at the invited role (`orgName` rejected)
+ *
+ * Keeping both on one endpoint means an invited user never has to create a throwaway
+ * organization just to get an account.
+ */
 export class SignupDto {
   @ApiProperty({ example: 'alice@example.com', format: 'email' })
   @IsEmail()
@@ -26,12 +42,23 @@ export class SignupDto {
   @MinLength(1)
   name: string;
 
-  @ApiProperty({
+  @ApiPropertyOptional({
     example: 'Acme',
     description:
-      'An organization is created alongside the account; the signing-up user becomes its OWNER.',
+      'Name of a new organization to create; the signing-up user becomes its OWNER. Required unless `invitationToken` is supplied, and rejected when it is.',
   })
+  @ValidateIf((dto: SignupDto) => dto.invitationToken === undefined)
   @IsString()
   @MinLength(1)
-  orgName: string;
+  orgName?: string;
+
+  @ApiPropertyOptional({
+    example: 'ecd735f750f80ce51683cd53f720a4d20b081d05227f3c528ca3d0233ff12883',
+    description:
+      'Token from an invitation email. Supply it to join the inviting organization instead of creating a new one. Must have been issued to the same email address used here.',
+  })
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  invitationToken?: string;
 }

@@ -45,14 +45,47 @@ model User {
   passwordHash String?
   name         String?
   googleId     String?       @unique
+  /// "Log out everywhere" epoch. Access tokens issued before this instant are rejected
+  /// by JwtStrategy, which makes account-wide revocation immediate instead of waiting
+  /// out the access token's lifetime (see docs/decisions.md D-38).
+  sessionsRevokedAt DateTime?
   createdAt    DateTime      @default(now())
   updatedAt    DateTime      @updatedAt
   memberships     Membership[]
   documents       Document[]   @relation("DocumentCreatedBy")
   chatSessions    ChatSession[]
   sentInvitations Invitation[]
+  refreshTokens   RefreshToken[]
 
   @@map("users")
+}
+
+/// One row per issued refresh token. Only the SHA-256 of the token is stored, so a
+/// database leak yields nothing usable (see docs/decisions.md D-35).
+///
+/// `familyId` links every token descended from a single login. Rotation issues a new
+/// token in the same family and revokes the old one; presenting an already-revoked
+/// token means it leaked, so the whole family is killed — that user's other devices,
+/// which have their own families, are unaffected.
+model RefreshToken {
+  id        String    @id @default(cuid())
+  userId    String
+  familyId  String
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  /// Device metadata, carried forward on every rotation, so a user can recognise
+  /// their own sessions in the listing. Best-effort: both are client-controlled.
+  userAgent String?
+  ipAddress String?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([familyId])
+  @@index([expiresAt])
+  @@map("refresh_tokens")
 }
 
 model Membership {

@@ -31,7 +31,7 @@ It's a portfolio project, built to demonstrate three things that are hard to fak
 | ORM | Prisma 7 (via `@prisma/adapter-pg` driver adapter) |
 | Background jobs | BullMQ + Redis |
 | AI | Gemini (chat + `text-embedding-004`, 768-dim vectors) |
-| Auth | Passport — local (email/password) + Google OAuth, JWT sessions |
+| Auth | Passport — local (email/password) + Google OAuth; short-lived JWTs with rotating refresh tokens |
 | Testing | Jest (unit + e2e), Playwright (planned) |
 
 **Why `pgvector` and not a dedicated vector database?** For a corpus of this size, a
@@ -175,8 +175,11 @@ Then fill it in:
 | `REDIS_URL` | Redis connection string (BullMQ) |
 | `GEMINI_API_KEY` | Gemini API key — embeddings and chat |
 | `JWT_SECRET` | Signing secret for access tokens — min 32 chars, generate with `openssl rand -base64 48` |
+| `ACCESS_TOKEN_TTL_SECONDS` | Access token lifetime (optional; 60–3600, default 900) |
+| `REFRESH_TOKEN_TTL_DAYS` | Refresh token lifetime (optional; 1–365, default 30) |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth credentials (optional) |
 | `GOOGLE_CALLBACK_URL` | OAuth redirect URI (optional; defaults to `http://localhost:3000/api/v1/auth/google/callback`) |
+| `TRUST_PROXY` | Reverse-proxy hop count (optional; unset = trust none). Required in production for correct client IPs — and therefore correct per-IP rate limiting |
 
 Matching the Docker Compose service above:
 
@@ -236,11 +239,38 @@ All routes are prefixed with `/api/v1`. Every route requires a
 
 | Method | Endpoint | Access | Description |
 |---|---|---|---|
-| `POST` | `/auth/signup` | public | Create a user + their first org (they become `OWNER`) |
-| `POST` | `/auth/login` | public | Exchange email/password for an access token |
+| `POST` | `/auth/signup` | public | Create an account — with `orgName` you found an org and become its `OWNER`; with `invitationToken` you join the inviting org at the invited role |
+| `POST` | `/auth/login` | public | Exchange email/password for a token pair |
+| `POST` | `/auth/refresh` | public | Exchange a refresh token for a new pair — the presented one is consumed |
+| `POST` | `/auth/logout` | public | End the session a refresh token belongs to (always `204`) |
+| `POST` | `/auth/logout-all` | authenticated | End every session for the caller, on every device — takes effect immediately |
+| `GET` | `/auth/sessions` | authenticated | List live sessions, with the current one marked |
+| `DELETE` | `/auth/sessions/:sessionId` | authenticated | End one session — "log out that device" |
 | `GET` | `/auth/google` | public | Begin Google OAuth |
-| `GET` | `/auth/google/callback` | public | OAuth callback → access token |
+| `GET` | `/auth/google/callback` | public | OAuth callback → token pair in the redirect fragment |
 | `GET` | `/auth/me` | authenticated | Current user and their org memberships |
+
+#### Sessions
+
+Signup, login, and refresh all return the same shape:
+
+```json
+{ "accessToken": "eyJ…", "refreshToken": "k7Qw…", "expiresIn": 900, "user": { … } }
+```
+
+The **access token** is a JWT sent on every request and lives 15 minutes — short because a JWT
+cannot be revoked. The **refresh token** is opaque, lives 30 days, is stored only as a SHA-256
+hash, and is exchanged at `/auth/refresh` when the access token expires.
+
+Refreshing **rotates**: the presented token dies and a new one comes back, so the client must
+store it. Presenting a spent token means a copy is circulating, so that session is revoked
+entirely — other devices are unaffected.
+
+Each login is its own session, listed at `GET /auth/sessions` with the device it came from and
+the current one marked. Ending one session stops that device refreshing, but an access token it
+already holds works until it expires; `logout-all` is the exception — it stamps a revocation
+instant on the account, so existing access tokens die on their next request. See
+[`docs/auth.md`](docs/auth.md) for the full model.
 
 ### Organisations
 
@@ -258,26 +288,45 @@ All routes are prefixed with `/api/v1`. Every route requires a
 
 Errors use Nest's standard shape: `{ statusCode, message, error }`.
 
-### Example: signup → invite → accept
+### Onboarding: found an org, or join one
+
+There are two ways into the system, and both go through `POST /auth/signup`:
+
+```
+Alice (no account)                      Bob (invited)
+  │                                       │
+  ├─ signup { …, orgName: "Acme" }        ├─ signup { …, invitationToken }
+  │  → creates Acme, Alice is OWNER       │  → joins Acme at the invited role,
+  │                                       │    creating no org of his own
+  └─ invites bob@example.com ─────────────┘
+```
 
 ```bash
-# 1. Sign up (creates the user and their org)
+# 1. Alice founds an organization
 curl -X POST http://localhost:3000/api/v1/auth/signup \
   -H 'Content-Type: application/json' \
   -d '{"email":"alice@example.com","password":"password123","name":"Alice","orgName":"Acme"}'
 
-# 2. Invite a teammate (returns an invitation token)
+# 2. Alice invites a teammate (OWNER/ADMIN only; returns an invitation token)
 curl -X POST http://localhost:3000/api/v1/orgs/$ORG_ID/invitations \
   -H "Authorization: Bearer $ALICE_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"email":"bob@example.com","role":"MEMBER"}'
 
-# 3. Bob accepts once he has an account
-curl -X POST http://localhost:3000/api/v1/orgs/invitations/accept \
-  -H "Authorization: Bearer $BOB_TOKEN" \
+# 3. Bob signs up with the token — no orgName, and no org of his own is created
+curl -X POST http://localhost:3000/api/v1/auth/signup \
   -H 'Content-Type: application/json' \
-  -d "{\"token\":\"$INVITE_TOKEN\"}"
+  -d "{\"email\":\"bob@example.com\",\"password\":\"password123\",\"name\":\"Bob\",\"invitationToken\":\"$INVITE_TOKEN\"}"
 ```
+
+The invitation must have been issued to the same email Bob signs up with, so the token
+alone is not a usable credential. Invitations are single-use and expire after 7 days.
+
+Someone who **already** has an account uses `POST /orgs/invitations/accept` with the same
+token instead — they gain a *second* membership and keep everything they already had, so a
+user can be OWNER of their own org and MEMBER of another simultaneously.
+
+Full details, including every edge case: [`docs/auth.md`](docs/auth.md).
 
 > **Note:** no email provider is wired up yet. The invitation token is returned
 > directly in the API response as an MVP stand-in for emailing an invite link.
@@ -325,6 +374,7 @@ test/
   e2e/          end-to-end specs
 docs/
   roadmap.md    full requirements and milestone plan
+  auth.md       how identity, organizations, and roles fit together
   decisions.md  every non-obvious choice, with rationale and trade-offs
 ```
 

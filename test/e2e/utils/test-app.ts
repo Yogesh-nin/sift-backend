@@ -1,9 +1,11 @@
 import { Test } from '@nestjs/testing';
 import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import helmet from 'helmet';
 import { App } from 'supertest/types';
 import { AppModule } from '../../../src/app.module';
 import { AllExceptionsFilter } from '../../../src/common/filters/all-exceptions.filter';
+import { setupTrustProxy } from '../../../src/common/trust-proxy';
 
 /**
  * Boots a real Nest app configured exactly as main.ts does, against the real dev DB.
@@ -16,6 +18,9 @@ export async function createTestApp(): Promise<INestApplication<App>> {
   }).compile();
 
   const app = moduleFixture.createNestApplication();
+  // A no-op unless TRUST_PROXY is set, but it stays here so this bootstrap keeps
+  // matching main.ts rather than drifting the moment someone configures it.
+  setupTrustProxy(app, app.get(ConfigService));
   app.use(helmet());
   app.setGlobalPrefix('api/v1');
   app.useGlobalPipes(

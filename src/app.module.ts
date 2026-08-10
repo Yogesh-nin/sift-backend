@@ -9,6 +9,10 @@ import { PrismaModule } from './prisma/prisma.module';
 import { AuthModule } from './auth/auth.module';
 import { OrgsModule } from './orgs/orgs.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
+import {
+  DEFAULT_ACCESS_TOKEN_TTL_SECONDS,
+  DEFAULT_REFRESH_TOKEN_TTL_DAYS,
+} from './auth/auth.constants';
 
 /** Placeholder shipped in .env.example — refuse to boot if it reaches a real deployment. */
 const PLACEHOLDER_JWT_SECRET = 'dev-secret-change-me';
@@ -35,9 +39,35 @@ const PLACEHOLDER_JWT_SECRET = 'dev-secret-change-me';
               'JWT_SECRET is still the placeholder from .env.example — generate one with `openssl rand -base64 48`',
             'string.min': 'JWT_SECRET must be at least 32 characters',
           }),
+        // Access tokens are not revocable, so this is the window a stolen one stays
+        // useful. Capped at an hour: past that the refresh token stops being the
+        // thing that actually controls session length.
+        // `.empty('')` so a copied-from-.env.example blank falls back to the default
+        // instead of failing "must be a number" at boot.
+        ACCESS_TOKEN_TTL_SECONDS: Joi.number()
+          .empty('')
+          .min(60)
+          .max(3600)
+          .default(DEFAULT_ACCESS_TOKEN_TTL_SECONDS),
+        // How long a session survives without a refresh (sliding — each rotation
+        // resets it).
+        REFRESH_TOKEN_TTL_DAYS: Joi.number()
+          .empty('')
+          .min(1)
+          .max(365)
+          .default(DEFAULT_REFRESH_TOKEN_TTL_DAYS),
         // Force API docs on in production (off there by default — they enumerate
         // the attack surface). Reasonable to enable for a public portfolio deploy.
         SWAGGER_ENABLED: Joi.string().valid('true', 'false').optional(),
+        // Comma-separated browser origins allowed to call this API. Defaults to
+        // the local frontend (:3001); a real deployment must set its own.
+        CORS_ORIGINS: Joi.string().allow('').optional(),
+        // How many reverse proxies sit in front of this app. Unset means none, so
+        // X-Forwarded-For is ignored and req.ip is the socket address. See
+        // src/common/trust-proxy.ts — this affects rate limiting, not just logging.
+        TRUST_PROXY: Joi.string().allow('').optional(),
+        // Where the Google OAuth callback sends the browser back to.
+        FRONTEND_URL: Joi.string().uri().allow('').optional(),
         // Optional integrations: absent is fine, the app degrades rather than failing.
         GEMINI_API_KEY: Joi.string().allow('').optional(),
         GOOGLE_CLIENT_ID: Joi.string().allow('').optional(),

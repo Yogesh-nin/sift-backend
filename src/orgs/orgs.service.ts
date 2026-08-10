@@ -11,6 +11,7 @@ import { Role } from '../generated/prisma/enums';
 import { CreateOrgDto } from './dto/create-org.dto';
 import { InviteMemberDto } from './dto/invite-member.dto';
 import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
+import { assertInvitationUsable } from './invitation-validation';
 
 const INVITATION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
@@ -91,20 +92,8 @@ export class OrgsService {
       where: { token },
     });
 
-    if (!invitation) {
-      throw new NotFoundException('Invitation not found');
-    }
-    if (invitation.acceptedAt) {
-      throw new ConflictException('Invitation has already been accepted');
-    }
-    if (invitation.expiresAt < new Date()) {
-      throw new BadRequestException('Invitation has expired');
-    }
-    if (invitation.email !== userEmail.toLowerCase()) {
-      throw new ForbiddenException(
-        'This invitation was issued to a different email address',
-      );
-    }
+    // Shared with the signup-through-invite path in AuthService.
+    assertInvitationUsable(invitation, userEmail);
 
     return this.prisma.$transaction(async (tx) => {
       const membership = await tx.membership.upsert({
