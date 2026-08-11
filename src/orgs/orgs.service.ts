@@ -7,13 +7,32 @@ import {
 } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { Invitation } from '../generated/prisma/client';
 import { Role } from '../generated/prisma/enums';
 import { CreateOrgDto } from './dto/create-org.dto';
+import { UpdateOrgDto } from './dto/update-org.dto';
 import { InviteMemberDto } from './dto/invite-member.dto';
 import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
 import { assertInvitationUsable } from './invitation-validation';
 
 const INVITATION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+/**
+ * The service-layer half of `EmailVerifiedGuard`, for the two operations that
+ * authorize purely on an email address.
+ *
+ * Duplicating the guard's check looks redundant and isn't: the guard protects a
+ * *route*, and a route decorator is exactly the kind of thing that gets forgotten
+ * when a second caller appears. The same argument the project already makes for
+ * org scoping — enforce it where the data is touched, not only at the edge.
+ */
+function assertEmailVerified(emailVerified: boolean): void {
+  if (!emailVerified) {
+    throw new ForbiddenException(
+      'Confirm your email address before using invitations addressed to it',
+    );
+  }
+}
 
 @Injectable()
 export class OrgsService {
@@ -26,6 +45,19 @@ export class OrgsService {
         data: { userId, orgId: org.id, role: Role.OWNER },
       });
       return org;
+    });
+  }
+
+  /**
+   * `orgId` has already been verified against the caller's memberships by
+   * OrgMembershipGuard, so this can update by primary key — but note the org is
+   * *the* tenant boundary here, not a row inside one, so there is no second
+   * scoping column to filter on.
+   */
+  async updateOrg(orgId: string, dto: UpdateOrgDto) {
+    return this.prisma.organization.update({
+      where: { id: orgId },
+      data: { name: dto.name },
     });
   }
 
@@ -87,11 +119,94 @@ export class OrgsService {
     });
   }
 
-  async acceptInvitation(userId: string, userEmail: string, token: string) {
+  /**
+   * Invitations addressed to the caller, so someone who created an account without
+   * clicking the invite link (or signed in with Google, which cannot carry the
+   * token through the OAuth redirect) can still find and redeem them.
+   *
+   * The `select` is explicit and omits `token` on purpose. The token is a secret
+   * meant for the email channel; re-emitting it over the API would put a bearer
+   * credential into response logs and browser history for no gain, since the
+   * caller can already redeem these by id. Expired invitations are filtered out
+   * rather than shown and then rejected on accept.
+   */
+  async listMyInvitations(userEmail: string, emailVerified: boolean) {
+    assertEmailVerified(emailVerified);
+    return this.prisma.invitation.findMany({
+      where: {
+        email: userEmail.toLowerCase(),
+        acceptedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      select: {
+        id: true,
+        role: true,
+        createdAt: true,
+        expiresAt: true,
+        org: { select: { id: true, name: true } },
+        invitedBy: { select: { id: true, name: true, email: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async acceptInvitationByToken(
+    userId: string,
+    userEmail: string,
+    token: string,
+  ) {
     const invitation = await this.prisma.invitation.findUnique({
       where: { token },
     });
+    return this.redeemInvitation(userId, userEmail, invitation, 'holds-token');
+  }
 
+  /**
+   * Redeeming one listed by `listMyInvitations`, which deliberately doesn't hand
+   * back tokens.
+   *
+   * Safe without the token *only because the caller's address is verified*. The
+   * authorization here is `assertInvitationUsable`'s email comparison, and that
+   * comparison is worth exactly what the address is worth: with no verification,
+   * registering a colleague's email and accepting their invitation is a four-step
+   * privilege escalation into someone else's organization. Hence the required
+   * `emailVerified` argument rather than a check the caller can forget.
+   */
+  async acceptInvitationById(
+    userId: string,
+    userEmail: string,
+    emailVerified: boolean,
+    invitationId: string,
+  ) {
+    assertEmailVerified(emailVerified);
+    const invitation = await this.prisma.invitation.findUnique({
+      where: { id: invitationId },
+    });
+    return this.redeemInvitation(
+      userId,
+      userEmail,
+      invitation,
+      'verified-email',
+    );
+  }
+
+  /**
+   * `proof` records *how* the caller established the address is theirs, and is
+   * required rather than inferred so neither redemption path can be added later
+   * without answering the question.
+   *
+   *   `holds-token`    — the token was delivered to that inbox and they have it,
+   *                      which is itself proof; this path also upgrades the
+   *                      account to verified.
+   *   `verified-email` — no token, so the email must already be proven; the
+   *                      caller asserts that above.
+   */
+  private async redeemInvitation(
+    userId: string,
+    userEmail: string,
+    invitation: Invitation | null,
+    proof: 'holds-token' | 'verified-email',
+  ) {
     // Shared with the signup-through-invite path in AuthService.
     assertInvitationUsable(invitation, userEmail);
 
@@ -105,6 +220,18 @@ export class OrgsService {
         where: { id: invitation.id },
         data: { acceptedAt: new Date() },
       });
+
+      // Redeeming a token that was mailed to this address demonstrates access to
+      // the inbox just as well as clicking a verification link does, so don't
+      // make them do it twice. Scoped to still-unverified rows so an already
+      // verified account keeps its original timestamp.
+      if (proof === 'holds-token') {
+        await tx.user.updateMany({
+          where: { id: userId, emailVerifiedAt: null },
+          data: { emailVerifiedAt: new Date() },
+        });
+      }
+
       return membership;
     });
   }

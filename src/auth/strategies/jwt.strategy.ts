@@ -32,7 +32,14 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
     // outstanding tokens stop working immediately rather than at expiry.
     const user = await this.prisma.user.findUnique({
       where: { id: payload.sub },
-      select: { id: true, email: true, sessionsRevokedAt: true },
+      // emailVerifiedAt rides along free — this row was being read anyway, which is
+      // the same argument that made sessionsRevokedAt cheap (D-38).
+      select: {
+        id: true,
+        email: true,
+        sessionsRevokedAt: true,
+        emailVerifiedAt: true,
+      },
     });
     if (!user) {
       throw new UnauthorizedException('User no longer exists');
@@ -48,7 +55,12 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
       throw new UnauthorizedException('Session has been revoked');
     }
 
-    return { id: user.id, email: user.email, sessionId: payload.sid };
+    return {
+      id: user.id,
+      email: user.email,
+      sessionId: payload.sid,
+      emailVerified: user.emailVerifiedAt !== null,
+    };
   }
 }
 

@@ -12,7 +12,7 @@ import { Role } from '../generated/prisma/enums';
 describe('OrgsService', () => {
   let service: OrgsService;
   let prisma: {
-    organization: { create: jest.Mock; delete: jest.Mock };
+    organization: { create: jest.Mock; delete: jest.Mock; update: jest.Mock };
     membership: {
       create: jest.Mock;
       findMany: jest.Mock;
@@ -25,14 +25,16 @@ describe('OrgsService', () => {
     invitation: {
       create: jest.Mock;
       findUnique: jest.Mock;
+      findMany: jest.Mock;
       update: jest.Mock;
     };
+    user: { updateMany: jest.Mock };
     $transaction: jest.Mock;
   };
 
   beforeEach(async () => {
     prisma = {
-      organization: { create: jest.fn(), delete: jest.fn() },
+      organization: { create: jest.fn(), delete: jest.fn(), update: jest.fn() },
       membership: {
         create: jest.fn(),
         findMany: jest.fn(),
@@ -45,8 +47,10 @@ describe('OrgsService', () => {
       invitation: {
         create: jest.fn(),
         findUnique: jest.fn(),
+        findMany: jest.fn(),
         update: jest.fn(),
       },
+      user: { updateMany: jest.fn() },
       $transaction: jest.fn((cb: (tx: unknown) => unknown) => cb(prisma)),
     };
 
@@ -109,7 +113,51 @@ describe('OrgsService', () => {
     });
   });
 
-  describe('acceptInvitation', () => {
+  describe('updateOrg', () => {
+    it('renames the org identified by the guard-verified orgId', async () => {
+      prisma.organization.update.mockResolvedValue({
+        id: 'org-1',
+        name: 'Acme',
+      });
+
+      await service.updateOrg('org-1', { name: 'Acme' });
+
+      expect(prisma.organization.update).toHaveBeenCalledWith({
+        where: { id: 'org-1' },
+        data: { name: 'Acme' },
+      });
+    });
+  });
+
+  describe('listMyInvitations', () => {
+    it('never returns the invitation token', async () => {
+      prisma.invitation.findMany.mockResolvedValue([]);
+
+      await service.listMyInvitations('Carol@Example.com', true);
+
+      const [args] = prisma.invitation.findMany.mock.calls[0] as [
+        { select: Record<string, unknown> },
+      ];
+      // An explicit select, asserted explicitly: adding a field to the model must
+      // not quietly start emitting a bearer credential over the API.
+      expect(args.select).not.toHaveProperty('token');
+    });
+
+    it('scopes to the caller’s own email, lowercased, and hides spent or expired invitations', async () => {
+      prisma.invitation.findMany.mockResolvedValue([]);
+
+      await service.listMyInvitations('Carol@Example.com', true);
+
+      const [args] = prisma.invitation.findMany.mock.calls[0] as [
+        { where: { email: string; acceptedAt: null; expiresAt: unknown } },
+      ];
+      expect(args.where.email).toBe('carol@example.com');
+      expect(args.where.acceptedAt).toBeNull();
+      expect(args.where.expiresAt).toEqual({ gt: expect.any(Date) });
+    });
+  });
+
+  describe('acceptInvitationById', () => {
     const baseInvitation = {
       id: 'invite-1',
       orgId: 'org-1',
@@ -120,11 +168,138 @@ describe('OrgsService', () => {
       expiresAt: new Date(Date.now() + 60_000),
     };
 
+    // The id is not a secret the way the token is, so the email check is doing all
+    // the authorization work here. If it ever stopped, knowing an id would be enough
+    // to join someone else's org.
+    it('rejects an invitation id issued to a different email', async () => {
+      prisma.invitation.findUnique.mockResolvedValue(baseInvitation);
+
+      await expect(
+        service.acceptInvitationById(
+          'user-1',
+          'mallory@example.com',
+          true,
+          'invite-1',
+        ),
+      ).rejects.toThrow(ForbiddenException);
+      expect(prisma.membership.upsert).not.toHaveBeenCalled();
+    });
+
+    it('creates the membership at the invited role for the right user', async () => {
+      prisma.invitation.findUnique.mockResolvedValue(baseInvitation);
+      prisma.membership.upsert.mockResolvedValue({ id: 'membership-1' });
+
+      await service.acceptInvitationById(
+        'user-1',
+        'carol@example.com',
+        true,
+        'invite-1',
+      );
+
+      expect(prisma.invitation.findUnique).toHaveBeenCalledWith({
+        where: { id: 'invite-1' },
+      });
+      expect(prisma.membership.upsert).toHaveBeenCalledWith({
+        where: { userId_orgId: { userId: 'user-1', orgId: 'org-1' } },
+        create: { userId: 'user-1', orgId: 'org-1', role: Role.MEMBER },
+        update: {},
+      });
+    });
+
+    it('throws NotFoundException for an unknown id', async () => {
+      prisma.invitation.findUnique.mockResolvedValue(null);
+
+      await expect(
+        service.acceptInvitationById(
+          'user-1',
+          'carol@example.com',
+          true,
+          'nope',
+        ),
+      ).rejects.toThrow(NotFoundException);
+    });
+  });
+
+  // The whole point of requiring a verified address on the tokenless paths: the
+  // email comparison inside assertInvitationUsable is the only authorization
+  // there is, and an unverified address is just a string the caller typed at
+  // signup. Without these, registering a colleague's email is enough to list and
+  // accept their invitation.
+  describe('unverified email addresses cannot use the tokenless paths', () => {
+    it('refuses to list invitations for an unverified address', async () => {
+      await expect(
+        service.listMyInvitations('carol@example.com', false),
+      ).rejects.toThrow(ForbiddenException);
+      expect(prisma.invitation.findMany).not.toHaveBeenCalled();
+    });
+
+    it('refuses to redeem by id for an unverified address, without even looking it up', async () => {
+      await expect(
+        service.acceptInvitationById(
+          'user-1',
+          'carol@example.com',
+          false,
+          'invite-1',
+        ),
+      ).rejects.toThrow(ForbiddenException);
+      expect(prisma.invitation.findUnique).not.toHaveBeenCalled();
+      expect(prisma.membership.upsert).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('acceptInvitationByToken', () => {
+    const baseInvitation = {
+      id: 'invite-1',
+      orgId: 'org-1',
+      email: 'carol@example.com',
+      role: Role.MEMBER,
+      token: 'tok-1',
+      acceptedAt: null as Date | null,
+      expiresAt: new Date(Date.now() + 60_000),
+    };
+
+    // Holding a token that was mailed to the address demonstrates inbox access as
+    // well as clicking a confirmation link does, so this path works unverified —
+    // and upgrades the account on the way through.
+    it('works for an unverified user and marks their address verified', async () => {
+      prisma.invitation.findUnique.mockResolvedValue(baseInvitation);
+      prisma.membership.upsert.mockResolvedValue({ id: 'membership-1' });
+
+      await service.acceptInvitationByToken(
+        'user-1',
+        'carol@example.com',
+        'tok-1',
+      );
+
+      expect(prisma.user.updateMany).toHaveBeenCalledWith({
+        where: { id: 'user-1', emailVerifiedAt: null },
+        data: { emailVerifiedAt: expect.any(Date) },
+      });
+    });
+
+    it('does not touch verification state when redeeming by id', async () => {
+      prisma.invitation.findUnique.mockResolvedValue(baseInvitation);
+      prisma.membership.upsert.mockResolvedValue({ id: 'membership-1' });
+
+      await service.acceptInvitationById(
+        'user-1',
+        'carol@example.com',
+        true,
+        'invite-1',
+      );
+
+      expect(prisma.user.updateMany).not.toHaveBeenCalled();
+    });
+
     it('throws NotFoundException for an unknown token', async () => {
       prisma.invitation.findUnique.mockResolvedValue(null);
 
       await expect(
-        service.acceptInvitation('user-1', 'carol@example.com', 'bad-token'),
+        service.acceptInvitationByToken(
+          'user-1',
+          'carol@example.com',
+          'bad-token',
+        ),
       ).rejects.toThrow(NotFoundException);
     });
 
@@ -135,7 +310,7 @@ describe('OrgsService', () => {
       });
 
       await expect(
-        service.acceptInvitation('user-1', 'carol@example.com', 'tok-1'),
+        service.acceptInvitationByToken('user-1', 'carol@example.com', 'tok-1'),
       ).rejects.toThrow(ConflictException);
     });
 
@@ -146,7 +321,7 @@ describe('OrgsService', () => {
       });
 
       await expect(
-        service.acceptInvitation('user-1', 'carol@example.com', 'tok-1'),
+        service.acceptInvitationByToken('user-1', 'carol@example.com', 'tok-1'),
       ).rejects.toThrow(BadRequestException);
     });
 
@@ -154,7 +329,11 @@ describe('OrgsService', () => {
       prisma.invitation.findUnique.mockResolvedValue(baseInvitation);
 
       await expect(
-        service.acceptInvitation('user-1', 'mallory@example.com', 'tok-1'),
+        service.acceptInvitationByToken(
+          'user-1',
+          'mallory@example.com',
+          'tok-1',
+        ),
       ).rejects.toThrow(ForbiddenException);
       expect(prisma.membership.upsert).not.toHaveBeenCalled();
     });
@@ -163,7 +342,11 @@ describe('OrgsService', () => {
       prisma.invitation.findUnique.mockResolvedValue(baseInvitation);
       prisma.membership.upsert.mockResolvedValue({ id: 'membership-1' });
 
-      await service.acceptInvitation('user-1', 'carol@example.com', 'tok-1');
+      await service.acceptInvitationByToken(
+        'user-1',
+        'carol@example.com',
+        'tok-1',
+      );
 
       expect(prisma.membership.upsert).toHaveBeenCalledWith({
         where: { userId_orgId: { userId: 'user-1', orgId: 'org-1' } },

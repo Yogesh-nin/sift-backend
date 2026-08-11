@@ -53,8 +53,7 @@ describe('Security hardening (e2e)', () => {
         .send({
           email: `stray-${suffix}@example.com`,
           password: 'password123',
-          name: 'Stray',
-          orgName: 'Stray Org',
+          name: `Stray ${suffix}`,
           role: 'OWNER', // not on the DTO — must be refused, not ignored
         })
         .expect(400);
@@ -72,8 +71,7 @@ describe('Security hardening (e2e)', () => {
       const payload = {
         email,
         password: 'password123',
-        name: 'Racer',
-        orgName: `Race Org ${suffix}`,
+        name: `Racer ${suffix}`,
       };
 
       const results = await Promise.all(
@@ -131,8 +129,12 @@ describe('Security hardening (e2e)', () => {
           '/api/v1/auth/sessions',
           '/api/v1/auth/sessions/{sessionId}',
           '/api/v1/auth/me',
+          '/api/v1/auth/verify-email',
+          '/api/v1/auth/verify-email/resend',
           '/api/v1/orgs',
+          '/api/v1/orgs/invitations/mine',
           '/api/v1/orgs/invitations/accept',
+          '/api/v1/orgs/invitations/{invitationId}/accept',
           '/api/v1/orgs/{orgId}/members',
           '/api/v1/orgs/{orgId}/invitations',
           '/api/v1/orgs/{orgId}/members/{membershipId}',

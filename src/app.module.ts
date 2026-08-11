@@ -6,9 +6,12 @@ import * as Joi from 'joi';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { PrismaModule } from './prisma/prisma.module';
+import { MailerModule } from './common/mailer/mailer.module';
 import { AuthModule } from './auth/auth.module';
 import { OrgsModule } from './orgs/orgs.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
+import { OrgMembershipGuard } from './common/guards/org-membership.guard';
+import { RolesGuard } from './common/guards/roles.guard';
 import {
   DEFAULT_ACCESS_TOKEN_TTL_SECONDS,
   DEFAULT_REFRESH_TOKEN_TTL_DAYS,
@@ -59,6 +62,37 @@ const PLACEHOLDER_JWT_SECRET = 'dev-secret-change-me';
         // Force API docs on in production (off there by default — they enumerate
         // the attack surface). Reasonable to enable for a public portfolio deploy.
         SWAGGER_ENABLED: Joi.string().valid('true', 'false').optional(),
+        // --- Test-address verification shortcut. Both must be set for it to work. ---
+        //
+        // Together these let any address ending in TEST_EMAIL_SUFFIX be confirmed with
+        // one fixed code, so manual testing doesn't need a real inbox.
+        //
+        // In production that is a straight authentication bypass — it would let anyone
+        // confirm a matching address and walk back into the invitation escalation that
+        // email verification exists to close. So it isn't merely discouraged: setting
+        // either one with NODE_ENV=production **fails the boot**, the same way the
+        // placeholder JWT_SECRET does. A bypass you can forget to turn off is not a
+        // bypass you should be able to configure.
+        TEST_EMAIL_SUFFIX: Joi.string()
+          .allow('')
+          .optional()
+          .when('NODE_ENV', {
+            is: 'production',
+            then: Joi.valid('').messages({
+              'any.only':
+                'TEST_EMAIL_SUFFIX must not be set in production — it enables a verification bypass',
+            }),
+          }),
+        TEST_EMAIL_VERIFICATION_CODE: Joi.string()
+          .allow('')
+          .optional()
+          .when('NODE_ENV', {
+            is: 'production',
+            then: Joi.valid('').messages({
+              'any.only':
+                'TEST_EMAIL_VERIFICATION_CODE must not be set in production — it enables a verification bypass',
+            }),
+          }),
         // Comma-separated browser origins allowed to call this API. Defaults to
         // the local frontend (:3001); a real deployment must set its own.
         CORS_ORIGINS: Joi.string().allow('').optional(),
@@ -80,6 +114,7 @@ const PLACEHOLDER_JWT_SECRET = 'dev-secret-change-me';
     // with @Throttle (see AuthController).
     ThrottlerModule.forRoot([{ name: 'default', ttl: 60_000, limit: 100 }]),
     PrismaModule,
+    MailerModule,
     AuthModule,
     OrgsModule,
   ],
@@ -91,6 +126,16 @@ const PLACEHOLDER_JWT_SECRET = 'dev-secret-change-me';
     { provide: APP_GUARD, useClass: ThrottlerGuard },
     // Every route requires a valid JWT by default — routes opt out with @Public().
     { provide: APP_GUARD, useClass: JwtAuthGuard },
+    // Any route with an `:orgId` param has the caller's membership verified against
+    // the database here, before the handler runs. Global rather than per-route
+    // `@UseGuards`, so a new org-scoped controller cannot be shipped unprotected by
+    // forgetting a decorator — the param *is* the opt-in. No-ops on routes without
+    // one. Must follow JwtAuthGuard, which is what sets req.user.
+    { provide: APP_GUARD, useClass: OrgMembershipGuard },
+    // Reads the role the guard above just verified, against @Roles() metadata.
+    // Also global: a route carrying @Roles() but missing @UseGuards(RolesGuard)
+    // would otherwise look restricted and enforce nothing.
+    { provide: APP_GUARD, useClass: RolesGuard },
   ],
 })
 export class AppModule {}

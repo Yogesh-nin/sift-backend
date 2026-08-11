@@ -45,6 +45,16 @@ model User {
   passwordHash String?
   name         String?
   googleId     String?       @unique
+  /// When the address in `email` was actually proven to belong to this account —
+  /// by clicking a verification link, redeeming an invitation sent to it, or being
+  /// asserted by Google with `email_verified`. Null means the address is a *claim*
+  /// and nothing more, so it must not authorize anything (see docs/decisions.md D-42).
+  emailVerifiedAt            DateTime?
+  /// SHA-256 of the outstanding verification token; the plaintext only ever goes to
+  /// the email channel. At most one is live per user — reissuing overwrites it.
+  emailVerificationTokenHash String?   @unique
+  /// When that token was issued. Doubles as its expiry basis and the resend cooldown.
+  emailVerificationSentAt    DateTime?
   /// "Log out everywhere" epoch. Access tokens issued before this instant are rejected
   /// by JwtStrategy, which makes account-wide revocation immediate instead of waiting
   /// out the access token's lifetime (see docs/decisions.md D-38).

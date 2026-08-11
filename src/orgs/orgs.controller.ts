@@ -17,6 +17,7 @@ import {
 } from '@nestjs/swagger';
 import { OrgsService } from './orgs.service';
 import { CreateOrgDto } from './dto/create-org.dto';
+import { UpdateOrgDto } from './dto/update-org.dto';
 import { InviteMemberDto } from './dto/invite-member.dto';
 import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
 import { AcceptInvitationDto } from './dto/accept-invitation.dto';
@@ -24,8 +25,7 @@ import { ErrorResponseDto } from '../common/dto/error-response.dto';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { CurrentOrg } from '../common/decorators/current-org.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
-import { OrgMembershipGuard } from '../common/guards/org-membership.guard';
-import { RolesGuard } from '../common/guards/roles.guard';
+import { EmailVerifiedGuard } from '../common/guards/email-verified.guard';
 import type { AuthenticatedUser } from '../common/types/request-context';
 import { Role } from '../generated/prisma/enums';
 
@@ -33,6 +33,13 @@ import { Role } from '../generated/prisma/enums';
  * Every `:orgId` route runs OrgMembershipGuard first, which verifies the caller's
  * membership against the database and rejects with 403 otherwise. The path param
  * is a claim, never a trusted value.
+ *
+ * That guard and RolesGuard are both registered globally in AppModule, so the
+ * routes below carry `@Roles()` metadata but no `@UseGuards` — the `:orgId` param
+ * is what opts a route into membership verification. This is deliberate: when the
+ * guards were attached per route, a controller that forgot one was silently
+ * unprotected, and `CurrentOrg` handed the service an `undefined` orgId that
+ * Prisma drops from the WHERE clause rather than rejecting.
  */
 @ApiTags('organizations')
 @ApiBearerAuth('bearer')
@@ -65,9 +72,73 @@ export class OrgsController {
     return this.orgsService.listMyOrgs(user.id);
   }
 
+  @Get('invitations/mine')
+  @UseGuards(EmailVerifiedGuard)
+  @ApiOperation({
+    summary: 'List invitations addressed to the caller',
+    description:
+      'How a user who signed up without clicking their invite link — or through Google, where the token cannot survive the OAuth redirect — discovers a pending invitation. Expired and already-accepted invitations are omitted. The invitation token is deliberately **not** returned; redeem these by id.\n\n' +
+      '**Requires a confirmed email address.** This route answers "what has been sent to *you*", and until the address is proven, "you" is just a string typed at signup.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Pending invitations, with the inviting org and inviter.',
+  })
+  @ApiResponse({
+    status: 403,
+    description: 'Email address is not confirmed yet.',
+    type: ErrorResponseDto,
+  })
+  listMyInvitations(@CurrentUser() user: AuthenticatedUser) {
+    return this.orgsService.listMyInvitations(user.email, user.emailVerified);
+  }
+
+  @Post('invitations/:invitationId/accept')
+  @UseGuards(EmailVerifiedGuard)
+  @ApiParam({ name: 'invitationId' })
+  @ApiOperation({
+    summary: 'Accept an invitation listed by /orgs/invitations/mine',
+    description:
+      'Authorization is the email match, exactly as for the token form — an id belonging to someone else’s invitation is a 403.\n\n' +
+      '**Requires a confirmed email address**, because that match is the *only* thing standing between the caller and the organization. Without a token to present, an unproven address is not evidence of anything. Use `POST /orgs/invitations/accept` if you still have the invite link.',
+  })
+  @ApiResponse({ status: 201, description: 'The membership that was created.' })
+  @ApiResponse({
+    status: 400,
+    description: 'Invitation has expired.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 403,
+    description:
+      'Invitation was issued to a different email address, or the caller’s own address is not confirmed yet.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'No invitation matches that id.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 409,
+    description: 'Invitation has already been accepted.',
+    type: ErrorResponseDto,
+  })
+  acceptInvitationById(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('invitationId') invitationId: string,
+  ) {
+    return this.orgsService.acceptInvitationById(
+      user.id,
+      user.email,
+      user.emailVerified,
+      invitationId,
+    );
+  }
+
   @Post('invitations/accept')
   @ApiOperation({
-    summary: 'Accept an invitation',
+    summary: 'Accept an invitation by token',
     description:
       'Only succeeds if the token is unexpired, unused, and was issued to the authenticated user’s own email address.',
   })
@@ -96,11 +167,35 @@ export class OrgsController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: AcceptInvitationDto,
   ) {
-    return this.orgsService.acceptInvitation(user.id, user.email, dto.token);
+    return this.orgsService.acceptInvitationByToken(
+      user.id,
+      user.email,
+      dto.token,
+    );
+  }
+
+  @Patch(':orgId')
+  @Roles(Role.OWNER, Role.ADMIN)
+  @ApiParam({
+    name: 'orgId',
+    description: 'Verified against the caller’s memberships.',
+  })
+  @ApiOperation({
+    summary: 'Rename an organization',
+    description:
+      'OWNER or ADMIN only. Signup derives a placeholder name from the user, so this is how an organization gets its real one.',
+  })
+  @ApiResponse({ status: 200, description: 'The updated organization.' })
+  @ApiResponse({
+    status: 403,
+    description: 'Caller is not a member, or lacks the OWNER/ADMIN role.',
+    type: ErrorResponseDto,
+  })
+  updateOrg(@CurrentOrg() org: { orgId: string }, @Body() dto: UpdateOrgDto) {
+    return this.orgsService.updateOrg(org.orgId, dto);
   }
 
   @Get(':orgId/members')
-  @UseGuards(OrgMembershipGuard)
   @ApiParam({
     name: 'orgId',
     description: 'Verified against the caller’s memberships.',
@@ -117,7 +212,6 @@ export class OrgsController {
   }
 
   @Post(':orgId/invitations')
-  @UseGuards(OrgMembershipGuard, RolesGuard)
   @Roles(Role.OWNER, Role.ADMIN)
   @ApiParam({ name: 'orgId' })
   @ApiOperation({
@@ -148,7 +242,6 @@ export class OrgsController {
   }
 
   @Get(':orgId/invitations')
-  @UseGuards(OrgMembershipGuard, RolesGuard)
   @Roles(Role.OWNER, Role.ADMIN)
   @ApiParam({ name: 'orgId' })
   @ApiOperation({ summary: 'List pending invitations (OWNER/ADMIN only)' })
@@ -163,7 +256,6 @@ export class OrgsController {
   }
 
   @Delete(':orgId/members/:membershipId')
-  @UseGuards(OrgMembershipGuard, RolesGuard)
   @Roles(Role.OWNER, Role.ADMIN)
   @ApiParam({ name: 'orgId' })
   @ApiParam({ name: 'membershipId' })
@@ -197,7 +289,6 @@ export class OrgsController {
   }
 
   @Patch(':orgId/members/:membershipId/role')
-  @UseGuards(OrgMembershipGuard, RolesGuard)
   @Roles(Role.OWNER)
   @ApiParam({ name: 'orgId' })
   @ApiParam({ name: 'membershipId' })
@@ -231,7 +322,6 @@ export class OrgsController {
   }
 
   @Delete(':orgId')
-  @UseGuards(OrgMembershipGuard, RolesGuard)
   @Roles(Role.OWNER)
   @ApiParam({ name: 'orgId' })
   @ApiOperation({

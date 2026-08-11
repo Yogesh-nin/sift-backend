@@ -53,8 +53,7 @@ describe('Refresh tokens (e2e)', () => {
       .send({
         email,
         password: PASSWORD,
-        name: 'Refresh Tester',
-        orgName: `Refresh Org ${suffix}`,
+        name: `Refresh Tester ${suffix}`,
       })
       .expect(201);
 
@@ -265,8 +264,7 @@ describe('Refresh tokens (e2e)', () => {
         .send({
           email: `stranger-${suffix}@example.com`,
           password: PASSWORD,
-          name: 'Stranger',
-          orgName: `Stranger Org ${suffix}`,
+          name: `Stranger ${suffix}`,
         })
         .expect(201);
 

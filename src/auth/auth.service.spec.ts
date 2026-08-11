@@ -10,6 +10,7 @@ import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import { AuthService } from './auth.service';
 import { RefreshTokenService } from './refresh-token.service';
+import { EmailVerificationService } from './email-verification.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma } from '../generated/prisma/client';
 import { Role } from '../generated/prisma/enums';
@@ -33,6 +34,11 @@ describe('AuthService', () => {
     $transaction: jest.Mock;
   };
   let jwt: { sign: jest.Mock };
+  let emailVerification: {
+    sendVerificationEmail: jest.Mock;
+    resend: jest.Mock;
+    verify: jest.Mock;
+  };
   let refreshTokens: {
     issueForNewSession: jest.Mock;
     rotate: jest.Mock;
@@ -48,6 +54,7 @@ describe('AuthService', () => {
     passwordHash: 'hashed-password',
     name: 'Alice',
     googleId: null,
+    emailVerifiedAt: null as Date | null,
     createdAt: new Date(),
     updatedAt: new Date(),
   };
@@ -68,6 +75,11 @@ describe('AuthService', () => {
       $transaction: jest.fn((cb: (tx: unknown) => unknown) => cb(prisma)),
     };
     jwt = { sign: jest.fn().mockReturnValue('signed.jwt.token') };
+    emailVerification = {
+      sendVerificationEmail: jest.fn().mockResolvedValue(undefined),
+      resend: jest.fn().mockResolvedValue(undefined),
+      verify: jest.fn(),
+    };
     refreshTokens = {
       issueForNewSession: jest.fn().mockResolvedValue({
         token: 'refresh-token-1',
@@ -87,6 +99,10 @@ describe('AuthService', () => {
         { provide: PrismaService, useValue: prisma },
         { provide: JwtService, useValue: jwt },
         { provide: RefreshTokenService, useValue: refreshTokens },
+        {
+          provide: EmailVerificationService,
+          useValue: emailVerification,
+        },
         { provide: ConfigService, useValue: { get: () => 900 } },
       ],
     }).compile();
@@ -97,7 +113,7 @@ describe('AuthService', () => {
   afterEach(() => jest.clearAllMocks());
 
   describe('signup', () => {
-    it('creates a user, an org, and an OWNER membership', async () => {
+    it('creates a user, an org named after them, and an OWNER membership', async () => {
       prisma.user.findUnique.mockResolvedValue(null);
       prisma.user.create.mockResolvedValue(rawUser);
       const organization = {
@@ -112,7 +128,6 @@ describe('AuthService', () => {
         email: 'Alice@Example.com',
         password: 'password123',
         name: 'Alice',
-        orgName: 'Alice Org',
       });
 
       expect(prisma.user.create).toHaveBeenCalledWith(
@@ -120,12 +135,45 @@ describe('AuthService', () => {
           data: expect.objectContaining({ email: 'alice@example.com' }),
         }),
       );
+      // Signup takes no org name — it is derived, and must match what the Google
+      // path derives for the same person.
       expect(organization.create).toHaveBeenCalledWith({
-        data: { name: 'Alice Org' },
+        data: { name: "Alice's Organization" },
       });
       expect(membership.create).toHaveBeenCalledWith({
         data: { userId: rawUser.id, orgId: 'org-1', role: Role.OWNER },
       });
+    });
+
+    // Plain signup proves nothing about the address, so the account starts
+    // unverified and gets a link. Returning that token in the HTTP response
+    // instead — the way invitations do — would defeat the entire feature, since
+    // the attacker is precisely the person who typed the address.
+    it('leaves a password signup unverified and mails a confirmation link', async () => {
+      prisma.user.findUnique.mockResolvedValue(null);
+      prisma.user.create.mockResolvedValue(rawUser);
+      (prisma as unknown as Record<string, unknown>).organization = {
+        create: jest.fn().mockResolvedValue({ id: 'org-1' }),
+      };
+      (prisma as unknown as Record<string, unknown>).membership = {
+        create: jest.fn().mockResolvedValue({}),
+      };
+
+      const result = await service.signup({
+        email: 'alice@example.com',
+        password: 'password123',
+        name: 'Alice',
+      });
+
+      const [args] = prisma.user.create.mock.calls[0] as [
+        { data: Record<string, unknown> },
+      ];
+      expect(args.data.emailVerifiedAt).toBeNull();
+      expect(emailVerification.sendVerificationEmail).toHaveBeenCalledWith(
+        rawUser,
+      );
+      // The token must never travel back over the API.
+      expect(JSON.stringify(result)).not.toContain('emailVerificationToken');
     });
 
     it('rejects a duplicate email without touching the DB further', async () => {
@@ -136,7 +184,6 @@ describe('AuthService', () => {
           email: 'alice@example.com',
           password: 'password123',
           name: 'Alice',
-          orgName: 'Alice Org',
         }),
       ).rejects.toThrow(ConflictException);
       expect(prisma.user.create).not.toHaveBeenCalled();
@@ -185,6 +232,14 @@ describe('AuthService', () => {
         expect(prisma.invitation.update).toHaveBeenCalledWith(
           expect.objectContaining({ where: { id: 'invite-1' } }),
         );
+
+        // Holding a token that was mailed to this address already proves inbox
+        // access, so don't send a second link asking them to prove it again.
+        const [args] = prisma.user.create.mock.calls[0] as [
+          { data: Record<string, unknown> },
+        ];
+        expect(args.data.emailVerifiedAt).toEqual(expect.any(Date));
+        expect(emailVerification.sendVerificationEmail).not.toHaveBeenCalled();
       });
 
       it('rejects a token issued to a different email', async () => {
@@ -219,20 +274,6 @@ describe('AuthService', () => {
         ).rejects.toThrow(BadRequestException);
         expect(prisma.user.create).not.toHaveBeenCalled();
       });
-
-      it('rejects supplying both orgName and invitationToken', async () => {
-        await expect(
-          service.signup({
-            email: invitation.email,
-            password: 'password123',
-            name: 'Carol',
-            orgName: 'Sneaky Org',
-            invitationToken: 'tok-1',
-          }),
-        ).rejects.toThrow(BadRequestException);
-        // Rejected before any lookup — nothing was touched.
-        expect(prisma.user.findUnique).not.toHaveBeenCalled();
-      });
     });
 
     // Regression: the pre-check can't stop two concurrent signups racing past it.
@@ -258,7 +299,6 @@ describe('AuthService', () => {
           email: 'alice@example.com',
           password: 'password123',
           name: 'Alice',
-          orgName: 'Alice Org',
         }),
       ).rejects.toThrow(ConflictException);
     });
@@ -277,7 +317,6 @@ describe('AuthService', () => {
         email: 'alice@example.com',
         password: 'password123',
         name: 'Alice',
-        orgName: 'Alice Org',
       });
 
       expect(result.user).not.toHaveProperty('passwordHash');
@@ -297,7 +336,6 @@ describe('AuthService', () => {
         email: 'alice@example.com',
         password: 'password123',
         name: 'Alice',
-        orgName: 'Alice Org',
       });
 
       expect(result).toMatchObject({
@@ -403,6 +441,7 @@ describe('AuthService', () => {
         id: rawUser.id,
         email: rawUser.email,
         sessionId: 'family-2',
+        emailVerified: true,
       });
 
       expect(sessions.map((s) => s.current)).toEqual([false, true]);
@@ -414,6 +453,7 @@ describe('AuthService', () => {
       const sessions = await service.listSessions({
         id: rawUser.id,
         email: rawUser.email,
+        emailVerified: true,
       });
 
       expect(sessions[0].current).toBe(false);
@@ -516,12 +556,13 @@ describe('AuthService', () => {
       expect(prisma.user.create).not.toHaveBeenCalled();
     });
 
-    it('links googleId onto an existing email/password account', async () => {
+    it('links googleId onto an existing account that had already verified the address', async () => {
+      const verified = { ...rawUser, emailVerifiedAt: new Date() };
       prisma.user.findUnique
         .mockResolvedValueOnce(null) // no match by googleId
-        .mockResolvedValueOnce(rawUser); // match by email
+        .mockResolvedValueOnce(verified); // match by email
       prisma.user.update.mockResolvedValue({
-        ...rawUser,
+        ...verified,
         googleId: 'google-1',
       });
 
@@ -531,11 +572,47 @@ describe('AuthService', () => {
         name: 'Alice',
       });
 
+      // Two independent proofs of the same address: nothing to disarm, the
+      // password stays and existing sessions survive.
       expect(prisma.user.update).toHaveBeenCalledWith({
         where: { id: rawUser.id },
         data: { googleId: 'google-1' },
       });
+      expect(refreshTokens.revokeAllForUser).not.toHaveBeenCalled();
       expect(result).not.toHaveProperty('passwordHash');
+    });
+
+    // Account pre-hijacking: an attacker registers the victim's address with a
+    // password they know, then waits for the victim to sign in with Google. The
+    // old code simply attached googleId and handed the victim an account the
+    // attacker could still log into.
+    it('disarms an unverified local account instead of merging into it', async () => {
+      prisma.user.findUnique
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ ...rawUser, emailVerifiedAt: null });
+      prisma.user.update.mockResolvedValue({
+        ...rawUser,
+        googleId: 'google-1',
+        passwordHash: null,
+      });
+
+      await service.validateOAuthUser({
+        googleId: 'google-1',
+        email: 'alice@example.com',
+        name: 'Alice',
+      });
+
+      const [args] = prisma.user.update.mock.calls[0] as [
+        { data: Record<string, unknown> },
+      ];
+      // Google proved the address; the local account only ever claimed it.
+      expect(args.data.googleId).toBe('google-1');
+      expect(args.data.emailVerifiedAt).toEqual(expect.any(Date));
+      // The password was set against an address nobody had proven — it goes.
+      expect(args.data.passwordHash).toBeNull();
+      // And anything already logged in under it dies now, not in 15 minutes.
+      expect(args.data.sessionsRevokedAt).toEqual(expect.any(Date));
+      expect(refreshTokens.revokeAllForUser).toHaveBeenCalledWith(rawUser.id);
     });
 
     it('creates a new user + org when no account exists at all', async () => {
@@ -565,7 +642,42 @@ describe('AuthService', () => {
       expect(membership.create).toHaveBeenCalledWith({
         data: { userId: 'user-2', orgId: 'org-2', role: Role.OWNER },
       });
+      // Same derivation as the email/password path — the two entry points must
+      // provision identically, which is the whole reason signup stopped taking
+      // an org name.
+      expect(organization.create).toHaveBeenCalledWith({
+        data: { name: "New Person's Organization" },
+      });
       expect(result.id).toBe('user-2');
+    });
+
+    it('falls back to the email when Google returns no display name', async () => {
+      prisma.user.findUnique
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null);
+      prisma.user.create.mockResolvedValue({
+        ...rawUser,
+        id: 'user-3',
+        passwordHash: null,
+        googleId: 'google-3',
+      });
+      const organization = {
+        create: jest.fn().mockResolvedValue({ id: 'org-3' }),
+      };
+      (prisma as unknown as Record<string, unknown>).organization =
+        organization;
+      (prisma as unknown as Record<string, unknown>).membership = {
+        create: jest.fn().mockResolvedValue({}),
+      };
+
+      await service.validateOAuthUser({
+        googleId: 'google-3',
+        email: 'anon@example.com',
+      });
+
+      expect(organization.create).toHaveBeenCalledWith({
+        data: { name: "anon@example.com's Organization" },
+      });
     });
   });
 });

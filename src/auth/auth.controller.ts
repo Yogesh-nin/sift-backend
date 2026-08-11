@@ -27,11 +27,13 @@ import { AuthService } from './auth.service';
 import { SignupDto } from './dto/signup.dto';
 import { LoginDto } from './dto/login.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
+import { VerifyEmailDto } from './dto/verify-email.dto';
 import {
   AuthResponseDto,
   CurrentUserDto,
   LogoutAllResponseDto,
   SessionDto,
+  VerifyEmailResponseDto,
 } from './dto/auth-response.dto';
 import type { DeviceContext } from './refresh-token.service';
 import { ErrorResponseDto } from '../common/dto/error-response.dto';
@@ -69,8 +71,8 @@ export class AuthController {
     summary:
       'Create an account — either founding an organization or joining one',
     description:
-      'Two shapes, distinguished by `invitationToken`.\n\n' +
-      '**With `orgName`** — creates the user, creates an organization, and makes them its OWNER.\n\n' +
+      'Collects identity only; no organization name is accepted. Which organization the account lands in depends on `invitationToken`.\n\n' +
+      '**Without a token** — creates the user, creates an organization named after them, and makes them its OWNER. Rename it with `PATCH /orgs/{orgId}`.\n\n' +
       '**With `invitationToken`** — creates the user and joins the inviting organization at the invited role, creating no organization of their own. The token must have been issued to the same email.\n\n' +
       'Both run in a single transaction. Rate limited to 10 requests per minute.',
   })
@@ -78,7 +80,7 @@ export class AuthController {
   @ApiResponse({
     status: 400,
     description:
-      'Validation failed, unknown properties present, both `orgName` and `invitationToken` supplied, or the invitation has expired.',
+      'Validation failed, unknown properties present, or the invitation has expired.',
     type: ErrorResponseDto,
   })
   @ApiResponse({
@@ -300,5 +302,60 @@ export class AuthController {
   })
   me(@CurrentUser() user: AuthenticatedUser) {
     return this.authService.me(user.id);
+  }
+
+  /**
+   * Public because the link is clicked from an email, in a browser that may have
+   * no session — requiring a live access token would break the common case of
+   * confirming from a phone. The token in the body is the credential, and it is
+   * single-use.
+   */
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @Public()
+  @HttpCode(HttpStatus.OK)
+  @Post('verify-email')
+  @ApiOperation({
+    summary: 'Confirm an email address using the token from the link',
+    description:
+      'Marks the address as proven, which is what unlocks `GET /orgs/invitations/mine` and accepting an invitation by id.\n\n' +
+      'Single-use and valid for 24 hours. Unknown, expired, and already-used tokens all answer identically — the remedy is the same in each case: request a new link.\n\n' +
+      'Rate limited to 10 requests per minute.',
+  })
+  @ApiBody({ type: VerifyEmailDto })
+  @ApiResponse({ status: 200, type: VerifyEmailResponseDto })
+  @ApiResponse({
+    status: 400,
+    description: 'Unknown, expired, or already-used token.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({ status: 429, description: 'Rate limit exceeded.' })
+  async verifyEmail(@Body() dto: VerifyEmailDto) {
+    const { email } = await this.authService.verifyEmail(dto.token, dto.email);
+    return { email, emailVerified: true };
+  }
+
+  @Throttle({ default: { limit: 3, ttl: 60_000 } })
+  @HttpCode(HttpStatus.ACCEPTED)
+  @Post('verify-email/resend')
+  @ApiBearerAuth('bearer')
+  @ApiOperation({
+    summary: 'Send a fresh confirmation link to the authenticated user',
+    description:
+      'Replaces any outstanding link rather than adding a second one. Authenticated, so it can only ever mail the caller’s own address — and rate limited to 3 per minute on top of a 60-second server-side cooldown, so it cannot be turned into a way to flood an inbox.',
+  })
+  @ApiResponse({ status: 202, description: 'A new link has been sent.' })
+  @ApiResponse({
+    status: 400,
+    description: 'A link was sent too recently — wait before asking again.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 409,
+    description: 'This address is already confirmed.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({ status: 429, description: 'Rate limit exceeded.' })
+  async resendVerification(@CurrentUser() user: AuthenticatedUser) {
+    await this.authService.resendVerificationEmail(user.id);
   }
 }

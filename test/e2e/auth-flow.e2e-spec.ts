@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
 import { App } from 'supertest/types';
-import { createTestApp, uniqueSuffix } from './utils/test-app';
+import { createTestApp, uniqueSuffix, verifyEmailOf } from './utils/test-app';
 import { PrismaService } from '../../src/prisma/prisma.service';
 
 const PASSWORD = 'password123';
@@ -10,9 +10,13 @@ const PASSWORD = 'password123';
  * Request budget for this file — signup is throttled to 10/min, login to 5/min,
  * and the throttler's counters are per app instance (so per spec file).
  *
- *   signup : 8  (alice, alice-duplicate, bob, dave, both-rejected, carol-via-invite,
- *                impostor, unknown-token)          -> 2 spare
- *   login  : 2                                     -> 3 spare
+ *   signup       : 8  (alice, alice-duplicate, bob, dave, carol-via-invite,
+ *                      impostor, unknown-token, erin)   -> 2 spare
+ *   login        : 2                                    -> 3 spare
+ *   verify-email : 4  (alice, bob, dave, erin)          -> 6 spare
+ *
+ * Only accounts that need the tokenless invitation routes have to be verified;
+ * a signup redeeming an invitation token is already verified by having held it.
  *
  * Adding cases here means re-checking those counts, or a test fails with 429 and
  * looks like a real bug.
@@ -57,8 +61,7 @@ describe('Auth & multi-tenancy (e2e)', () => {
         .send({
           email: emails.alice,
           password: PASSWORD,
-          name: 'Alice',
-          orgName: `Alice Org ${suffix}`,
+          name: `Alice ${suffix}`,
         })
         .expect(201);
 
@@ -75,8 +78,7 @@ describe('Auth & multi-tenancy (e2e)', () => {
         .send({
           email: emails.alice,
           password: PASSWORD,
-          name: 'Alice',
-          orgName: 'Another Org',
+          name: `Alice ${suffix}`,
         })
         .expect(409);
     });
@@ -110,6 +112,11 @@ describe('Auth & multi-tenancy (e2e)', () => {
       expect(res.body.email).toBe(emails.alice);
       expect(res.body.memberships).toHaveLength(1);
       expect(res.body.memberships[0].role).toBe('OWNER');
+      // Signup accepts no org name, so the org is provisioned with a name derived
+      // from the user — identical to what the Google path would produce.
+      expect(res.body.memberships[0].org.name).toBe(
+        `Alice ${suffix}'s Organization`,
+      );
       aliceOrgId = res.body.memberships[0].org.id;
     });
   });
@@ -121,8 +128,7 @@ describe('Auth & multi-tenancy (e2e)', () => {
         .send({
           email: emails.bob,
           password: PASSWORD,
-          name: 'Bob',
-          orgName: `Bob Org ${suffix}`,
+          name: `Bob ${suffix}`,
         });
       bobToken = res.body.accessToken;
     });
@@ -178,8 +184,7 @@ describe('Auth & multi-tenancy (e2e)', () => {
         .send({
           email: emails.dave,
           password: PASSWORD,
-          name: 'Dave',
-          orgName: `Dave Org ${suffix}`,
+          name: `Dave ${suffix}`,
         });
       daveToken = res.body.accessToken;
     });
@@ -212,26 +217,13 @@ describe('Auth & multi-tenancy (e2e)', () => {
         .expect(403);
     });
 
-    it('rejects supplying both orgName and invitationToken', async () => {
-      await request(server)
-        .post('/api/v1/auth/signup')
-        .send({
-          email: `both-${suffix}@example.com`,
-          password: PASSWORD,
-          name: 'Both',
-          orgName: 'Should Not Be Created',
-          invitationToken: inviteToken,
-        })
-        .expect(400);
-    });
-
     it('signs the invited user straight into the inviting org, creating no org of their own', async () => {
       const signup = await request(server)
         .post('/api/v1/auth/signup')
         .send({
           email: emails.carol,
           password: PASSWORD,
-          name: 'Carol',
+          name: `Carol ${suffix}`,
           invitationToken: inviteToken,
         })
         .expect(201);
@@ -269,7 +261,7 @@ describe('Auth & multi-tenancy (e2e)', () => {
         .send({
           email: `impostor-${suffix}@example.com`,
           password: PASSWORD,
-          name: 'Impostor',
+          name: `Impostor ${suffix}`,
           invitationToken: res.body.token,
         })
         .expect(403);
@@ -281,7 +273,7 @@ describe('Auth & multi-tenancy (e2e)', () => {
         .send({
           email: `nosuch-${suffix}@example.com`,
           password: PASSWORD,
-          name: 'No Such',
+          name: `No Such ${suffix}`,
           invitationToken: 'definitely-not-a-real-token',
         })
         .expect(404);
@@ -337,9 +329,7 @@ describe('Auth & multi-tenancy (e2e)', () => {
         .expect(200);
 
       expect(orgs.body).toHaveLength(2);
-      const own = orgs.body.find((o: { name: string }) =>
-        o.name.startsWith('Dave Org'),
-      );
+      const own = orgs.body.find((o: { id: string }) => o.id !== aliceOrgId);
       const invited = orgs.body.find(
         (o: { id: string }) => o.id === aliceOrgId,
       );
@@ -361,6 +351,140 @@ describe('Auth & multi-tenancy (e2e)', () => {
         .set('Authorization', `Bearer ${carolToken}`)
         .send({ role: 'MEMBER' })
         .expect(403);
+    });
+  });
+
+  // Signup derives a placeholder org name, so renaming is how an org gets a real
+  // one — the flow that replaces the org-name field the signup form used to have.
+  describe('renaming an organization', () => {
+    it('forbids a non-member from renaming an org', async () => {
+      await request(server)
+        .patch(`/api/v1/orgs/${aliceOrgId}`)
+        .set('Authorization', `Bearer ${bobToken}`)
+        .send({ name: `Hijacked ${suffix}` })
+        .expect(403);
+    });
+
+    it('lets an OWNER rename their own org', async () => {
+      const res = await request(server)
+        .patch(`/api/v1/orgs/${aliceOrgId}`)
+        .set('Authorization', `Bearer ${aliceToken}`)
+        .send({ name: `Acme ${suffix}` })
+        .expect(200);
+
+      expect(res.body.name).toBe(`Acme ${suffix}`);
+    });
+
+    it('reflects the new name for every member, not just the renamer', async () => {
+      // Dave joined Alice's org as a MEMBER above and still owns his own.
+      const orgs = await request(server)
+        .get('/api/v1/orgs')
+        .set('Authorization', `Bearer ${daveToken}`)
+        .expect(200);
+
+      const renamed = orgs.body.find(
+        (o: { id: string }) => o.id === aliceOrgId,
+      );
+      expect(renamed.name).toBe(`Acme ${suffix}`);
+    });
+  });
+
+  // The recovery path for someone who created an account without redeeming their
+  // invite link — which is every user who signs in with Google, since the OAuth
+  // redirect cannot carry the token.
+  describe('discovering invitations addressed to you', () => {
+    const erinEmail = `erin-${suffix}@example.com`;
+    let erinToken: string;
+    let erinInvitationId: string;
+
+    it('lists a pending invitation for a user who signed up without the token', async () => {
+      await request(server)
+        .post(`/api/v1/orgs/${aliceOrgId}/invitations`)
+        .set('Authorization', `Bearer ${aliceToken}`)
+        .send({ email: erinEmail, role: 'MEMBER' })
+        .expect(201);
+
+      // Signs up cold, ignoring the invite entirely — so she founds her own org.
+      const signup = await request(server)
+        .post('/api/v1/auth/signup')
+        .send({
+          email: erinEmail,
+          password: PASSWORD,
+          name: `Erin ${suffix}`,
+        })
+        .expect(201);
+      erinToken = signup.body.accessToken;
+
+      // The address is still just a string she typed, so the routes that
+      // authorize *on* that address are shut. This is the whole point: without
+      // it, anyone could register a colleague's email and take their invitation.
+      await request(server)
+        .get('/api/v1/orgs/invitations/mine')
+        .set('Authorization', `Bearer ${erinToken}`)
+        .expect(403);
+
+      // Confirm it the way a real user does — follow the link that was mailed.
+      await verifyEmailOf(app, erinEmail);
+
+      const pending = await request(server)
+        .get('/api/v1/orgs/invitations/mine')
+        .set('Authorization', `Bearer ${erinToken}`)
+        .expect(200);
+
+      expect(pending.body).toHaveLength(1);
+      expect(pending.body[0].org.id).toBe(aliceOrgId);
+      expect(pending.body[0].role).toBe('MEMBER');
+      // The token is a secret for the email channel; the API must not re-emit it.
+      expect(pending.body[0]).not.toHaveProperty('token');
+      erinInvitationId = pending.body[0].id;
+    });
+
+    it("does not leak another user's invitations", async () => {
+      await verifyEmailOf(app, emails.bob);
+
+      const pending = await request(server)
+        .get('/api/v1/orgs/invitations/mine')
+        .set('Authorization', `Bearer ${bobToken}`)
+        .expect(200);
+
+      expect(
+        pending.body.every((i: { id: string }) => i.id !== erinInvitationId),
+      ).toBe(true);
+    });
+
+    // The id isn't secret the way the token is — the email check is what actually
+    // authorizes redemption, and it has to hold here too.
+    it("forbids redeeming someone else's invitation by id", async () => {
+      await request(server)
+        .post(`/api/v1/orgs/invitations/${erinInvitationId}/accept`)
+        .set('Authorization', `Bearer ${bobToken}`)
+        .expect(403);
+    });
+
+    it('redeems it by id, adding the org alongside the one she already owns', async () => {
+      await request(server)
+        .post(`/api/v1/orgs/invitations/${erinInvitationId}/accept`)
+        .set('Authorization', `Bearer ${erinToken}`)
+        .expect(201);
+
+      const orgs = await request(server)
+        .get('/api/v1/orgs')
+        .set('Authorization', `Bearer ${erinToken}`)
+        .expect(200);
+
+      expect(orgs.body).toHaveLength(2);
+      expect(
+        orgs.body.find((o: { id: string }) => o.id === aliceOrgId).role,
+      ).toBe('MEMBER');
+    });
+
+    it('drops it from the pending list once redeemed', async () => {
+      const pending = await request(server)
+        .get('/api/v1/orgs/invitations/mine')
+        .set('Authorization', `Bearer ${erinToken}`)
+        .expect(200);
+
+      expect(pending.body).toHaveLength(0);
     });
   });
 

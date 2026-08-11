@@ -8,6 +8,7 @@ import { LocalStrategy } from './strategies/local.strategy';
 import { JwtStrategy } from './strategies/jwt.strategy';
 import { GoogleStrategy } from './strategies/google.strategy';
 import { RefreshTokenService } from './refresh-token.service';
+import { EmailVerificationService } from './email-verification.service';
 import { accessTokenTtlSeconds } from './auth.constants';
 
 @Module({
@@ -29,10 +30,11 @@ import { accessTokenTtlSeconds } from './auth.constants';
   providers: [
     AuthService,
     RefreshTokenService,
+    EmailVerificationService,
     LocalStrategy,
     JwtStrategy,
     GoogleStrategy,
   ],
-  exports: [AuthService, RefreshTokenService],
+  exports: [AuthService, RefreshTokenService, EmailVerificationService],
 })
 export class AuthModule {}

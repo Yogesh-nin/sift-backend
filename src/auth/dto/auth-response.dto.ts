@@ -133,8 +133,24 @@ export class CurrentUserDto {
   createdAt: Date;
 
   @ApiProperty({
+    example: true,
+    description:
+      'Whether this address has actually been proven to belong to the account — by clicking the confirmation link, redeeming an invitation sent to it, or signing in with Google. While false, invitations addressed to it cannot be listed or accepted by id.',
+  })
+  emailVerified: boolean;
+
+  @ApiProperty({
     type: [MembershipSummaryDto],
     description: 'Every org the user belongs to, with their role in each.',
   })
   memberships: MembershipSummaryDto[];
+}
+
+/** Response of POST /auth/verify-email. */
+export class VerifyEmailResponseDto {
+  @ApiProperty({ example: 'alice@example.com' })
+  email: string;
+
+  @ApiProperty({ example: true })
+  emailVerified: boolean;
 }

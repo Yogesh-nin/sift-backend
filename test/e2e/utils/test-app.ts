@@ -2,10 +2,13 @@ import { Test } from '@nestjs/testing';
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import helmet from 'helmet';
+import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from '../../../src/app.module';
 import { AllExceptionsFilter } from '../../../src/common/filters/all-exceptions.filter';
 import { setupTrustProxy } from '../../../src/common/trust-proxy';
+import { MailerService } from '../../../src/common/mailer/mailer.service';
+import { InMemoryMailerService } from './in-memory-mailer';
 
 /**
  * Boots a real Nest app configured exactly as main.ts does, against the real dev DB.
@@ -15,7 +18,15 @@ import { setupTrustProxy } from '../../../src/common/trust-proxy';
 export async function createTestApp(): Promise<INestApplication<App>> {
   const moduleFixture = await Test.createTestingModule({
     imports: [AppModule],
-  }).compile();
+  })
+    // The one deliberate divergence from main.ts: mail goes to an in-memory
+    // outbox instead of the console. Everything else about the bootstrap must
+    // stay identical. Verification tokens never travel over the API and are
+    // stored hashed, so reading the outbox is the only way for a test to follow
+    // the link — which is also exactly what a real user does.
+    .overrideProvider(MailerService)
+    .useClass(InMemoryMailerService)
+    .compile();
 
   const app = moduleFixture.createNestApplication();
   // A no-op unless TRUST_PROXY is set, but it stays here so this bootstrap keeps
@@ -33,6 +44,27 @@ export async function createTestApp(): Promise<INestApplication<App>> {
   app.useGlobalFilters(new AllExceptionsFilter());
   await app.init();
   return app;
+}
+
+/** The outbox this app is writing to — the test-side stand-in for an inbox. */
+export function outboxOf(app: INestApplication<App>): InMemoryMailerService {
+  return app.get(MailerService);
+}
+
+/**
+ * Signs a user up and confirms their address, the way a real user would: read the
+ * link out of the mail, POST the token back. Most suites want a verified account
+ * and don't care about the ceremony.
+ */
+export async function verifyEmailOf(
+  app: INestApplication<App>,
+  email: string,
+): Promise<void> {
+  const token = outboxOf(app).verificationTokenFor(email);
+  await request(app.getHttpServer())
+    .post('/api/v1/auth/verify-email')
+    .send({ token })
+    .expect(200);
 }
 
 /** A short, unique-per-run suffix so parallel/repeated test runs never collide on unique columns (email). */

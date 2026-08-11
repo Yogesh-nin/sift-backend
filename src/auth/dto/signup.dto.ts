@@ -5,17 +5,19 @@ import {
   IsString,
   MaxLength,
   MinLength,
-  ValidateIf,
 } from 'class-validator';
 
 /**
- * Signup has two shapes, distinguished by whether an invitation token is present:
+ * Signup collects identity only. Which organization the new account lands in is
+ * decided server-side by whether an invitation token is present:
  *
- *   without token — create a new organization and become its OWNER (`orgName` required)
- *   with token    — join the inviting organization at the invited role (`orgName` rejected)
+ *   without token — an organization is created and the user becomes its OWNER
+ *   with token    — the user joins the inviting organization at the invited role
  *
- * Keeping both on one endpoint means an invited user never has to create a throwaway
- * organization just to get an account.
+ * There is deliberately no `orgName` field. The Google OAuth callback is a redirect
+ * with no request body, so it could never carry one; accepting it here would mean
+ * two entry points that provision organizations differently. Instead both derive a
+ * placeholder name and expose `PATCH /orgs/:orgId` to change it.
  */
 export class SignupDto {
   @ApiProperty({ example: 'alice@example.com', format: 'email' })
@@ -41,16 +43,6 @@ export class SignupDto {
   @IsString()
   @MinLength(1)
   name: string;
-
-  @ApiPropertyOptional({
-    example: 'Acme',
-    description:
-      'Name of a new organization to create; the signing-up user becomes its OWNER. Required unless `invitationToken` is supplied, and rejected when it is.',
-  })
-  @ValidateIf((dto: SignupDto) => dto.invitationToken === undefined)
-  @IsString()
-  @MinLength(1)
-  orgName?: string;
 
   @ApiPropertyOptional({
     example: 'ecd735f750f80ce51683cd53f720a4d20b081d05227f3c528ca3d0233ff12883',

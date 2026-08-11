@@ -27,12 +27,17 @@ describe('OrgMembershipGuard', () => {
     guard = new OrgMembershipGuard(prisma as unknown as PrismaService);
   });
 
-  it('rejects when the orgId route param is missing', async () => {
-    const { context } = makeContext({}, { id: 'user-1' });
+  // Now registered globally, so it sees every request. A route with no :orgId is
+  // simply not org-scoped — it must pass through untouched rather than 403.
+  // Nothing downstream can then mistake "no context" for "any org": CurrentOrg
+  // throws instead of yielding undefined.
+  it('passes through routes that have no orgId param, without querying', async () => {
+    const { context, request } = makeContext({}, { id: 'user-1' });
 
-    await expect(guard.canActivate(context)).rejects.toThrow(
-      ForbiddenException,
-    );
+    await expect(guard.canActivate(context)).resolves.toBe(true);
+    expect(prisma.membership.findUnique).not.toHaveBeenCalled();
+    expect(request.orgId).toBeUndefined();
+    expect(request.role).toBeUndefined();
   });
 
   it('rejects when there is no authenticated user', async () => {
