@@ -65,8 +65,14 @@ See roadmap doc for full detail. Core entities: `Organization`, `User`, `Members
 ## Roles
 
 - **OWNER** — full control, only role that can delete the org
-- **ADMIN** — manage members, create/edit/delete documents
-- **MEMBER** — read documents, use search/chat; cannot edit documents (confirm this is still the intended rule before building — it was a placeholder decision in planning)
+- **ADMIN** — manage members, edit/delete *any* document
+- **MEMBER** — read documents, use search/chat, **create documents, and edit/delete the ones they wrote**
+
+The MEMBER rule was settled in M2 (`docs/decisions.md` D-49), replacing the planning-stage placeholder
+of "members read-only": a knowledge base where only admins can add knowledge doesn't get any. The
+"author or admin" test is a pure function in `src/documents/document-permissions.ts` — it can't be a
+`@Roles()` decorator, because it depends on who wrote the row and `RolesGuard` only knows the caller's
+role.
 
 ## API conventions
 
@@ -214,7 +220,19 @@ _(Update this section as milestones complete — this is the single source of tr
   - **Verified against the DB, not assumed**: HNSW index `chunks_embedding_hnsw_idx` survived the migration; a chunk claiming org B while pointing at org A's document is rejected (`23503 chunks_documentId_orgId_fkey`); test rows rolled back.
   - **Trap left for M4 (in the Deferred table + D-47):** pgvector HNSW filters *after* walking its candidate list, so `WHERE orgId = $1 ORDER BY embedding <=> $2 LIMIT 10` can return zero rows for a small tenant in a large corpus even when good matches exist. Looks like "search is broken", is not a missing filter. pgvector here is 0.8.6, which has `hnsw.iterative_scan`. Write the small-tenant-in-large-corpus test when M4 lands.
   - Decision D-47. 112 unit + 69 e2e still green; build and lint clean.
-- [ ] M2 — Document CRUD
+- [x] M2 — Document CRUD
+  - **Endpoints** (`src/documents/`): `POST|GET /orgs/:orgId/documents`, `GET|PATCH|DELETE /orgs/:orgId/documents/:documentId`. Nested under `:orgId` **because the guard design requires it** — `OrgMembershipGuard` is global and keys off the presence of that param (D-44), so a flat `/documents?orgId=` route could not be verified at all. The controller carries no `@UseGuards` and no `@Roles()`.
+  - **Who may write** (D-49): any member creates; the author *or* ADMIN/OWNER edits and deletes. Replaces the roadmap's "members read-only" placeholder. The predicate is a pure function in `document-permissions.ts` — not expressible as `@Roles()`, since it depends on who wrote the row.
+  - **A foreign document is 404, never 403** (D-48). 403 admits the row exists, which is enough to enumerate another tenant's corpus by id. Falls out for free from scoping on `orgId` in the `WHERE` clause. The one deliberate 403 is editing a document you *can* already read but didn't write.
+  - **Pagination** (D-50): keyset cursor over `(createdAt DESC, id DESC)`, `{ data, nextCursor }`. **This is the envelope M4 search results and M5 chat history should reuse.** The id is a real tiebreaker, not decoration — `createdAt` collides on bulk import. Known cost: keyset can't sort by `updatedAt` (editing moves a row under the cursor), so the list is newest-*created* first. The list omits `content`.
+  - **Optimistic concurrency** (D-51): `version` is **required** on PATCH; the write is `updateMany({ where: { id, orgId, version } })` and `count === 0` is a conflict — the same CAS shape as refresh-token rotation. On failure the service re-checks existence, so a deleted document is 404 rather than an unsatisfiable 409.
+  - **Embedding staleness built now, for M3** (D-52): `contentHash`, `embeddedContentHash`, `embeddingStatus` (+ `EmbeddingStatus` enum). Stale is `contentHash != embeddedContentHash` — a comparison of two facts, not a flag, so a worker dying mid-run leaves the document detectably stale. **Content change → `PENDING`; title-only edit or byte-identical content deliberately does not re-embed.** `hashContent` must stay byte-compatible with the migration's `encode(sha256(convert_to(content,'UTF8')),'hex')`.
+  - **Migration** `20260812090000_add_document_versioning_and_embedding_state`, hand-written + `migrate deploy` for the usual two reasons. Replaces `documents_orgId_idx` with `documents_orgId_createdAt_id_idx` so the keyset walk comes off the index. Verified after applying: HNSW index intact, all columns/defaults correct.
+  - **`JSON_BODY_LIMIT` = 4mb** (`src/common/body-limits.ts`, called from `main.ts` *and* `test-app.ts` like `setupTrustProxy`). Express's unchosen 100kb default didn't cap documents uniformly — it capped them **by language**: a max-length ASCII document is 100,026 bytes and fit, while 50,000 Japanese characters (half the documented limit) is 150,026 bytes and 413'd. The limit sits *above* `MAX_CONTENT_LENGTH` on purpose, so oversize content is a 400 naming `content` rather than a parser-level 413. See D-53 — and note the first version of that comment stated the reason wrongly; it was corrected by measuring.
+  - **Markdown is stored verbatim and is NOT sanitized.** Escaping is the renderer's job. In the Deferred table, and it must be settled when the frontend renders documents.
+  - 160 unit + 100 e2e green (from 112/69). New: `document-permissions.spec.ts`, `document-cursor.spec.ts`, `content-hash.spec.ts` (pinned SHA-256 vectors, not read back from the implementation), `documents.service.spec.ts`, and `test/e2e/documents.e2e-spec.ts` — separate spec file for the usual throttler-budget reason; its pagination test walks every page asserting no duplicates and no omissions. Two new paths added to the `hardening.e2e-spec.ts` route list.
+  - Smoke-tested against the real `main.ts` bootstrap on a spare port (the e2e harness doesn't exercise it): create, 409 on stale version, 400 naming `content`, 150kB CJK document accepted, Swagger paths present.
+  - Decisions D-48 through D-53 added; Deferred table gained rows for `updatedAt` sorting, markdown sanitization, document history, and keyword filtering, and closed the pagination row **for documents only** — org/member/invitation lists are still unbounded.
 - [ ] M3 — Embedding pipeline
 - [ ] M4 — Semantic search
 - [ ] M5 — AI chat copilot (RAG)

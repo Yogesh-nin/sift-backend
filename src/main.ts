@@ -6,6 +6,7 @@ import helmet from 'helmet';
 import { AppModule } from './app.module';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { setupTrustProxy } from './common/trust-proxy';
+import { setupBodyLimits } from './common/body-limits';
 
 /**
  * Mounts OpenAPI docs at /docs (JSON at /docs-json).
@@ -37,6 +38,10 @@ function setupSwagger(app: INestApplication): void {
     .addTag(
       'organizations',
       'Organizations, membership, invitations, and roles',
+    )
+    .addTag(
+      'documents',
+      'Markdown documents, scoped to an organization — the corpus search and chat read from',
     )
     .addTag('health', 'Service health')
     .build();
@@ -78,6 +83,9 @@ async function bootstrap() {
 
   // Must precede anything that reads req.ip — the throttler and session recording.
   setupTrustProxy(app, config);
+
+  // Replaces Express's unchosen 100kb default, which silently capped document size.
+  setupBodyLimits(app);
 
   // Security headers, and drop the X-Powered-By framework fingerprint.
   app.use(helmet());

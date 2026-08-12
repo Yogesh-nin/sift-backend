@@ -1,0 +1,423 @@
+import { Test, TestingModule } from '@nestjs/testing';
+import {
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
+import { DocumentsService } from './documents.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { EmbeddingStatus, Role } from '../generated/prisma/enums';
+import { hashContent } from './content-hash';
+import { encodeCursor } from './document-cursor';
+
+const ORG = 'org-a';
+const OTHER_ORG = 'org-b';
+const AUTHOR = 'user-author';
+const OTHER_USER = 'user-other';
+const DOC = 'doc-1';
+
+describe('DocumentsService', () => {
+  let service: DocumentsService;
+  let prisma: {
+    document: {
+      create: jest.Mock;
+      findMany: jest.Mock;
+      findFirst: jest.Mock;
+      updateMany: jest.Mock;
+      deleteMany: jest.Mock;
+    };
+  };
+
+  beforeEach(async () => {
+    prisma = {
+      document: {
+        create: jest.fn(),
+        findMany: jest.fn(),
+        findFirst: jest.fn(),
+        updateMany: jest.fn(),
+        deleteMany: jest.fn(),
+      },
+    };
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        DocumentsService,
+        { provide: PrismaService, useValue: prisma },
+      ],
+    }).compile();
+
+    service = module.get<DocumentsService>(DocumentsService);
+  });
+
+  describe('create', () => {
+    it('stores the org from the argument and hashes the content', async () => {
+      prisma.document.create.mockResolvedValue({ id: DOC });
+
+      await service.create(ORG, AUTHOR, {
+        title: 'Onboarding',
+        content: 'hello',
+      });
+
+      expect(prisma.document.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            orgId: ORG,
+            createdById: AUTHOR,
+            contentHash: hashContent('hello'),
+          }),
+        }),
+      );
+    });
+
+    it('never selects the author password hash', async () => {
+      prisma.document.create.mockResolvedValue({ id: DOC });
+
+      await service.create(ORG, AUTHOR, { title: 't', content: 'c' });
+
+      // D-08: an `include: { createdBy: true }` here would put passwordHash on
+      // the wire. Assert the projection is explicit rather than trusting review.
+      const args = prisma.document.create.mock.calls[0][0];
+      expect(args.include).toBeUndefined();
+      expect(args.select.createdBy.select).toEqual({
+        id: true,
+        name: true,
+        email: true,
+      });
+    });
+
+    it('leaves a new document unembedded rather than claiming it is indexed', async () => {
+      prisma.document.create.mockResolvedValue({ id: DOC });
+
+      await service.create(ORG, AUTHOR, { title: 't', content: 'c' });
+
+      // Setting embeddedContentHash here would make the document permanently and
+      // invisibly stale — it would equal contentHash, so nothing would ever
+      // enqueue it.
+      const { data } = prisma.document.create.mock.calls[0][0];
+      expect(data.embeddedContentHash).toBeUndefined();
+      expect(data.embeddingStatus).toBeUndefined();
+    });
+  });
+
+  describe('list', () => {
+    const row = (id: string, createdAt: Date) => ({
+      id,
+      title: id,
+      version: 1,
+      embeddingStatus: EmbeddingStatus.PENDING,
+      createdAt,
+      updatedAt: createdAt,
+      createdBy: { id: AUTHOR, name: null, email: 'a@example.com' },
+    });
+
+    it('scopes to the org in the WHERE clause', async () => {
+      prisma.document.findMany.mockResolvedValue([]);
+
+      await service.list(ORG, {});
+
+      expect(prisma.document.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ orgId: ORG }),
+        }),
+      );
+    });
+
+    it('omits content from the projection', async () => {
+      prisma.document.findMany.mockResolvedValue([]);
+
+      await service.list(ORG, {});
+
+      // A page of 100 documents at the maximum length would otherwise be ~10MB.
+      const args = prisma.document.findMany.mock.calls[0][0];
+      expect(args.select.content).toBeUndefined();
+      expect(args.select.title).toBe(true);
+    });
+
+    it('fetches one row beyond the page to detect a next page', async () => {
+      prisma.document.findMany.mockResolvedValue([]);
+
+      await service.list(ORG, { limit: 5 });
+
+      expect(prisma.document.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({ take: 6 }),
+      );
+    });
+
+    it('returns exactly `limit` rows and a cursor when more exist', async () => {
+      const base = new Date('2026-08-12T10:00:00.000Z');
+      prisma.document.findMany.mockResolvedValue([
+        row('d1', base),
+        row('d2', base),
+        row('d3', base), // the probe row
+      ]);
+
+      const page = await service.list(ORG, { limit: 2 });
+
+      expect(page.data.map((d) => d.id)).toEqual(['d1', 'd2']);
+      // The cursor names the last *returned* row, not the probe.
+      expect(page.nextCursor).toBe(encodeCursor({ createdAt: base, id: 'd2' }));
+    });
+
+    it('returns a null cursor on the last page', async () => {
+      prisma.document.findMany.mockResolvedValue([
+        row('d1', new Date('2026-08-12T10:00:00.000Z')),
+      ]);
+
+      const page = await service.list(ORG, { limit: 2 });
+
+      expect(page.data).toHaveLength(1);
+      expect(page.nextCursor).toBeNull();
+    });
+
+    it('returns a null cursor when a page is exactly full', async () => {
+      // The probe row is what distinguishes "full page, no more" from "full page,
+      // more to come" — without it a client would fetch one empty page forever.
+      prisma.document.findMany.mockResolvedValue([
+        row('d1', new Date('2026-08-12T10:00:00.000Z')),
+        row('d2', new Date('2026-08-12T09:00:00.000Z')),
+      ]);
+
+      const page = await service.list(ORG, { limit: 2 });
+
+      expect(page.data).toHaveLength(2);
+      expect(page.nextCursor).toBeNull();
+    });
+
+    it('translates a cursor into a tie-broken keyset predicate', async () => {
+      const createdAt = new Date('2026-08-12T10:00:00.000Z');
+      prisma.document.findMany.mockResolvedValue([]);
+
+      await service.list(ORG, {
+        cursor: encodeCursor({ createdAt, id: 'd2' }),
+      });
+
+      expect(prisma.document.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            orgId: ORG,
+            OR: [
+              { createdAt: { lt: createdAt } },
+              { createdAt, id: { lt: 'd2' } },
+            ],
+          },
+        }),
+      );
+    });
+
+    it('keeps the org filter alongside the cursor predicate', async () => {
+      // Regression guard: a cursor spread that replaced `where` instead of
+      // extending it would page across every tenant at once.
+      prisma.document.findMany.mockResolvedValue([]);
+
+      await service.list(ORG, {
+        cursor: encodeCursor({ createdAt: new Date(), id: 'd2' }),
+      });
+
+      const { where } = prisma.document.findMany.mock.calls[0][0];
+      expect(where.orgId).toBe(ORG);
+    });
+  });
+
+  describe('findOne', () => {
+    it('scopes by org in the query rather than checking afterwards', async () => {
+      prisma.document.findFirst.mockResolvedValue({ id: DOC });
+
+      await service.findOne(ORG, DOC);
+
+      expect(prisma.document.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: DOC, orgId: ORG } }),
+      );
+    });
+
+    it("reports another org's document as not found", async () => {
+      // Cross-org isolation. The query returns nothing because orgId is in the
+      // WHERE clause, so 404 is indistinguishable from an id that never existed —
+      // no 403, which would confirm the document is real.
+      prisma.document.findFirst.mockResolvedValue(null);
+
+      await expect(service.findOne(OTHER_ORG, DOC)).rejects.toThrow(
+        NotFoundException,
+      );
+    });
+  });
+
+  describe('update', () => {
+    const existing = {
+      id: DOC,
+      createdById: AUTHOR,
+      contentHash: hashContent('original'),
+    };
+
+    it("reports another org's document as not found, before any permission check", async () => {
+      prisma.document.findFirst.mockResolvedValue(null);
+
+      await expect(
+        service.update(OTHER_ORG, AUTHOR, Role.OWNER, DOC, { version: 1 }),
+      ).rejects.toThrow(NotFoundException);
+      expect(prisma.document.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('rejects a MEMBER editing a document they did not write', async () => {
+      prisma.document.findFirst.mockResolvedValue(existing);
+
+      await expect(
+        service.update(ORG, OTHER_USER, Role.MEMBER, DOC, { version: 1 }),
+      ).rejects.toThrow(ForbiddenException);
+      expect(prisma.document.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('allows an ADMIN to edit a document someone else wrote', async () => {
+      prisma.document.findFirst
+        .mockResolvedValueOnce(existing)
+        .mockResolvedValue({ id: DOC });
+      prisma.document.updateMany.mockResolvedValue({ count: 1 });
+
+      await expect(
+        service.update(ORG, OTHER_USER, Role.ADMIN, DOC, { version: 1 }),
+      ).resolves.toBeDefined();
+    });
+
+    it('compare-and-swaps on version inside the WHERE clause', async () => {
+      prisma.document.findFirst
+        .mockResolvedValueOnce(existing)
+        .mockResolvedValue({ id: DOC });
+      prisma.document.updateMany.mockResolvedValue({ count: 1 });
+
+      await service.update(ORG, AUTHOR, Role.MEMBER, DOC, {
+        version: 4,
+        title: 'New title',
+      });
+
+      // The version must be part of the UPDATE's predicate, not compared in
+      // application code — read-then-write is not atomic.
+      expect(prisma.document.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: DOC, orgId: ORG, version: 4 },
+        }),
+      );
+      const { data } = prisma.document.updateMany.mock.calls[0][0];
+      expect(data.version).toEqual({ increment: 1 });
+    });
+
+    it('returns 409 when the version no longer matches', async () => {
+      prisma.document.findFirst
+        .mockResolvedValueOnce(existing)
+        // The re-check after the failed CAS: the row is still there, so this is a
+        // conflict rather than a deletion.
+        .mockResolvedValue({ id: DOC });
+      prisma.document.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(
+        service.update(ORG, AUTHOR, Role.MEMBER, DOC, { version: 1 }),
+      ).rejects.toThrow(ConflictException);
+    });
+
+    it('returns 404, not 409, when the row was deleted mid-update', async () => {
+      prisma.document.findFirst
+        .mockResolvedValueOnce(existing)
+        .mockResolvedValue(null);
+      prisma.document.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(
+        service.update(ORG, AUTHOR, Role.MEMBER, DOC, { version: 1 }),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    describe('embedding staleness', () => {
+      beforeEach(() => {
+        prisma.document.findFirst
+          .mockResolvedValueOnce(existing)
+          .mockResolvedValue({ id: DOC });
+        prisma.document.updateMany.mockResolvedValue({ count: 1 });
+      });
+
+      it('marks the document PENDING when the content actually changes', async () => {
+        await service.update(ORG, AUTHOR, Role.MEMBER, DOC, {
+          version: 1,
+          content: 'rewritten',
+        });
+
+        const { data } = prisma.document.updateMany.mock.calls[0][0];
+        expect(data.content).toBe('rewritten');
+        expect(data.contentHash).toBe(hashContent('rewritten'));
+        expect(data.embeddingStatus).toBe(EmbeddingStatus.PENDING);
+      });
+
+      it('preserves embeddedContentHash so staleness stays detectable', async () => {
+        await service.update(ORG, AUTHOR, Role.MEMBER, DOC, {
+          version: 1,
+          content: 'rewritten',
+        });
+
+        // Clearing it would lose the record of what was actually embedded, which
+        // is the other half of the `contentHash != embeddedContentHash` test.
+        const { data } = prisma.document.updateMany.mock.calls[0][0];
+        expect('embeddedContentHash' in data).toBe(false);
+      });
+
+      it('does not re-embed on a title-only edit', async () => {
+        await service.update(ORG, AUTHOR, Role.MEMBER, DOC, {
+          version: 1,
+          title: 'Renamed',
+        });
+
+        const { data } = prisma.document.updateMany.mock.calls[0][0];
+        expect(data.title).toBe('Renamed');
+        expect(data.embeddingStatus).toBeUndefined();
+        expect(data.content).toBeUndefined();
+      });
+
+      it('does not re-embed when identical content is resent', async () => {
+        // A client that PATCHes the whole document on every keystroke-save would
+        // otherwise burn an embedding job each time the user changed nothing.
+        await service.update(ORG, AUTHOR, Role.MEMBER, DOC, {
+          version: 1,
+          content: 'original',
+        });
+
+        const { data } = prisma.document.updateMany.mock.calls[0][0];
+        expect(data.embeddingStatus).toBeUndefined();
+        expect(data.content).toBeUndefined();
+      });
+    });
+  });
+
+  describe('remove', () => {
+    it("reports another org's document as not found", async () => {
+      prisma.document.findFirst.mockResolvedValue(null);
+
+      await expect(
+        service.remove(OTHER_ORG, AUTHOR, Role.OWNER, DOC),
+      ).rejects.toThrow(NotFoundException);
+      expect(prisma.document.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('rejects a MEMBER deleting a document they did not write', async () => {
+      prisma.document.findFirst.mockResolvedValue({
+        id: DOC,
+        createdById: AUTHOR,
+      });
+
+      await expect(
+        service.remove(ORG, OTHER_USER, Role.MEMBER, DOC),
+      ).rejects.toThrow(ForbiddenException);
+      expect(prisma.document.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('keeps the org filter on the statement that actually deletes', async () => {
+      prisma.document.findFirst.mockResolvedValue({
+        id: DOC,
+        createdById: AUTHOR,
+      });
+      prisma.document.deleteMany.mockResolvedValue({ count: 1 });
+
+      await service.remove(ORG, AUTHOR, Role.MEMBER, DOC);
+
+      // Not `delete({ where: { id } })`: the guarantee belongs in the mutating
+      // statement, where a later refactor of the fetch above cannot drop it.
+      expect(prisma.document.deleteMany).toHaveBeenCalledWith({
+        where: { id: DOC, orgId: ORG },
+      });
+    });
+  });
+});

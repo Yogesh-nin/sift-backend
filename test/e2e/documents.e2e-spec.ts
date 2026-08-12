@@ -1,0 +1,550 @@
+import { INestApplication } from '@nestjs/common';
+import request from 'supertest';
+import { App } from 'supertest/types';
+import { createTestApp, uniqueSuffix } from './utils/test-app';
+import { PrismaService } from '../../src/prisma/prisma.service';
+import { hashContent } from '../../src/documents/content-hash';
+import {
+  MAX_CONTENT_LENGTH,
+  MAX_TITLE_LENGTH,
+} from '../../src/documents/documents.constants';
+
+const PASSWORD = 'password123';
+
+/**
+ * The fields these assertions read off a list entry. `res.body` is `any`, so
+ * naming the shape is what keeps the callbacks below type-checked rather than
+ * silently propagating `any` through every `.map()`.
+ */
+interface ListedDocument {
+  id: string;
+  title: string;
+  createdAt: string;
+}
+
+/**
+ * Document CRUD, end to end against the real database.
+ *
+ * Its own spec file for the usual reason: throttler counters are in-memory per
+ * app instance, so a suite sharing a file with another can silently exhaust its
+ * budget and fail with 429s that look like real bugs.
+ *
+ * Request budget for this file — global 100/min, signup 10/min:
+ *   signup : 3 (alice, bob-via-invite, mallory)   -> 7 spare
+ *   login  : 0
+ *   other  : ~45, well under the global 100
+ *
+ * Bob signs up *with an invitation token*, which both puts him in Alice's org as
+ * a MEMBER and verifies his address (holding a token mailed to it is proof), so
+ * this suite needs no verify-email round trips at all.
+ *
+ * **Cleanup caveat**: orgs are deleted by `name contains suffix`, and org names
+ * are derived from the user's `name` at signup (D-40) — so every signup payload
+ * here must carry the suffix in `name` or it leaks organization rows.
+ */
+describe('Documents (e2e)', () => {
+  let app: INestApplication<App>;
+  let server: App;
+  let prisma: PrismaService;
+  const suffix = uniqueSuffix();
+
+  const emails = {
+    alice: `alice-${suffix}@example.com`,
+    bob: `bob-${suffix}@example.com`,
+    mallory: `mallory-${suffix}@example.com`,
+  };
+
+  /** Alice OWNs orgA; Bob is a MEMBER of it. Mallory OWNs an unrelated orgB. */
+  let aliceToken: string;
+  let aliceUserId: string;
+  let orgA: string;
+  let bobToken: string;
+  let malloryToken: string;
+  let orgB: string;
+
+  /** A document Alice wrote in orgA — the subject of most cross-org and permission cases. */
+  let aliceDocId: string;
+
+  const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+  beforeAll(async () => {
+    app = await createTestApp();
+    server = app.getHttpServer();
+    prisma = app.get(PrismaService);
+
+    const aliceRes = await request(server)
+      .post('/api/v1/auth/signup')
+      .send({
+        email: emails.alice,
+        password: PASSWORD,
+        name: `Alice ${suffix}`,
+      })
+      .expect(201);
+    aliceToken = aliceRes.body.accessToken;
+    aliceUserId = aliceRes.body.user.id;
+
+    const orgs = await request(server)
+      .get('/api/v1/orgs')
+      .set(auth(aliceToken))
+      .expect(200);
+    orgA = orgs.body[0].id;
+
+    const invite = await request(server)
+      .post(`/api/v1/orgs/${orgA}/invitations`)
+      .set(auth(aliceToken))
+      .send({ email: emails.bob, role: 'MEMBER' })
+      .expect(201);
+
+    const bobRes = await request(server)
+      .post('/api/v1/auth/signup')
+      .send({
+        email: emails.bob,
+        password: PASSWORD,
+        name: `Bob ${suffix}`,
+        invitationToken: invite.body.token,
+      })
+      .expect(201);
+    bobToken = bobRes.body.accessToken;
+
+    const malloryRes = await request(server)
+      .post('/api/v1/auth/signup')
+      .send({
+        email: emails.mallory,
+        password: PASSWORD,
+        name: `Mallory ${suffix}`,
+      })
+      .expect(201);
+    malloryToken = malloryRes.body.accessToken;
+
+    const malloryOrgs = await request(server)
+      .get('/api/v1/orgs')
+      .set(auth(malloryToken))
+      .expect(200);
+    orgB = malloryOrgs.body[0].id;
+  });
+
+  afterAll(async () => {
+    // Deleting orgs cascades memberships, invitations, documents and chunks.
+    await prisma.organization.deleteMany({
+      where: { name: { contains: suffix } },
+    });
+    await prisma.user.deleteMany({ where: { email: { contains: suffix } } });
+    await app.close();
+  });
+
+  describe('create and read', () => {
+    it('creates a document and returns it fully', async () => {
+      const res = await request(server)
+        .post(`/api/v1/orgs/${orgA}/documents`)
+        .set(auth(aliceToken))
+        .send({ title: 'Onboarding', content: '# Onboarding\n\nStep one.' })
+        .expect(201);
+
+      expect(res.body).toMatchObject({
+        title: 'Onboarding',
+        content: '# Onboarding\n\nStep one.',
+        version: 1,
+        // A new document has no chunks yet, and says so.
+        embeddingStatus: 'PENDING',
+      });
+      expect(res.body.createdBy.id).toBe(aliceUserId);
+
+      aliceDocId = res.body.id;
+    });
+
+    it('never puts the author password hash on the wire', async () => {
+      // D-08 escaped through an unconverted user object once already; an
+      // `include: { createdBy: true }` here would do it again.
+      const res = await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents/${aliceDocId}`)
+        .set(auth(aliceToken))
+        .expect(200);
+
+      expect(res.body.createdBy).not.toHaveProperty('passwordHash');
+      const author = res.body.createdBy as Record<string, unknown>;
+      expect(Object.keys(author).sort()).toEqual(['email', 'id', 'name']);
+    });
+
+    it('omits content from the list, but not from the detail view', async () => {
+      const list = await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents`)
+        .set(auth(aliceToken))
+        .expect(200);
+
+      const entry = (list.body.data as ListedDocument[]).find(
+        (d) => d.id === aliceDocId,
+      );
+      expect(entry).toBeDefined();
+      expect(entry).not.toHaveProperty('content');
+      expect(entry.title).toBe('Onboarding');
+    });
+
+    it('404s for a document id that does not exist', async () => {
+      await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents/doc-does-not-exist`)
+        .set(auth(aliceToken))
+        .expect(404);
+    });
+  });
+
+  /**
+   * The milestone's actual acceptance criterion, and the project's
+   * non-negotiable rule. Note what is asserted: a foreign document is **404**,
+   * never 403 — a 403 would confirm the document exists, which is itself a leak.
+   */
+  describe('cross-org isolation', () => {
+    it("does not show org A's documents in org B's list", async () => {
+      const res = await request(server)
+        .get(`/api/v1/orgs/${orgB}/documents`)
+        .set(auth(malloryToken))
+        .expect(200);
+
+      expect(
+        (res.body.data as ListedDocument[]).map((d) => d.id),
+      ).not.toContain(aliceDocId);
+    });
+
+    it("404s when reading org A's document through org B", async () => {
+      await request(server)
+        .get(`/api/v1/orgs/${orgB}/documents/${aliceDocId}`)
+        .set(auth(malloryToken))
+        .expect(404);
+    });
+
+    it("404s when updating org A's document through org B", async () => {
+      await request(server)
+        .patch(`/api/v1/orgs/${orgB}/documents/${aliceDocId}`)
+        .set(auth(malloryToken))
+        .send({ version: 1, title: 'Owned' })
+        .expect(404);
+    });
+
+    it("404s when deleting org A's document through org B", async () => {
+      await request(server)
+        .delete(`/api/v1/orgs/${orgB}/documents/${aliceDocId}`)
+        .set(auth(malloryToken))
+        .expect(404);
+    });
+
+    it("403s when naming org A's id directly, without membership", async () => {
+      // The other half: guessing the *org* id doesn't help either, because
+      // OrgMembershipGuard re-checks membership against the DB on every request.
+      await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents/${aliceDocId}`)
+        .set(auth(malloryToken))
+        .expect(403);
+    });
+
+    it('leaves the document intact after all of that', async () => {
+      await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents/${aliceDocId}`)
+        .set(auth(aliceToken))
+        .expect(200);
+    });
+  });
+
+  describe('who may write', () => {
+    let bobDocId: string;
+
+    it('lets a MEMBER create a document', async () => {
+      const res = await request(server)
+        .post(`/api/v1/orgs/${orgA}/documents`)
+        .set(auth(bobToken))
+        .send({ title: 'Bob notes', content: 'mine' })
+        .expect(201);
+
+      bobDocId = res.body.id;
+    });
+
+    it('lets a MEMBER edit their own document', async () => {
+      await request(server)
+        .patch(`/api/v1/orgs/${orgA}/documents/${bobDocId}`)
+        .set(auth(bobToken))
+        .send({ version: 1, title: 'Bob notes (edited)' })
+        .expect(200);
+    });
+
+    it("403s a MEMBER editing someone else's document", async () => {
+      await request(server)
+        .patch(`/api/v1/orgs/${orgA}/documents/${aliceDocId}`)
+        .set(auth(bobToken))
+        .send({ version: 1, title: 'Hijacked' })
+        .expect(403);
+    });
+
+    it("403s a MEMBER deleting someone else's document", async () => {
+      await request(server)
+        .delete(`/api/v1/orgs/${orgA}/documents/${aliceDocId}`)
+        .set(auth(bobToken))
+        .expect(403);
+    });
+
+    it("lets an OWNER edit a MEMBER's document", async () => {
+      // The elevated-role half of the rule — what makes moderation possible.
+      await request(server)
+        .patch(`/api/v1/orgs/${orgA}/documents/${bobDocId}`)
+        .set(auth(aliceToken))
+        .send({ version: 2, title: 'Bob notes (moderated)' })
+        .expect(200);
+    });
+  });
+
+  describe('optimistic concurrency', () => {
+    it('increments version on a successful update', async () => {
+      const res = await request(server)
+        .patch(`/api/v1/orgs/${orgA}/documents/${aliceDocId}`)
+        .set(auth(aliceToken))
+        .send({ version: 1, title: 'Onboarding v2' })
+        .expect(200);
+
+      expect(res.body.version).toBe(2);
+      expect(res.body.title).toBe('Onboarding v2');
+    });
+
+    it('409s a second writer working from the version they read', async () => {
+      // Exactly the lost update this exists to prevent: version 1 was current
+      // when this writer loaded the page, and no longer is.
+      const res = await request(server)
+        .patch(`/api/v1/orgs/${orgA}/documents/${aliceDocId}`)
+        .set(auth(aliceToken))
+        .send({ version: 1, content: 'a concurrent rewrite' })
+        .expect(409);
+
+      expect(res.body.message).toMatch(/modified since/i);
+    });
+
+    it('did not apply the rejected write', async () => {
+      const res = await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents/${aliceDocId}`)
+        .set(auth(aliceToken))
+        .expect(200);
+
+      expect(res.body.content).not.toBe('a concurrent rewrite');
+      expect(res.body.version).toBe(2);
+    });
+
+    it('400s an update with no version at all', async () => {
+      await request(server)
+        .patch(`/api/v1/orgs/${orgA}/documents/${aliceDocId}`)
+        .set(auth(aliceToken))
+        .send({ title: 'No version supplied' })
+        .expect(400);
+    });
+  });
+
+  /**
+   * "Don't skip the re-embedding step when a document is edited" is a
+   * non-negotiable in CLAUDE.md — and so, symmetrically, is not re-embedding a
+   * document that didn't change, which would burn a Gemini call and drop the
+   * document out of search while it reindexes.
+   */
+  describe('embedding staleness', () => {
+    /** Stand in for M3's worker having finished: mark the current content indexed. */
+    async function markIndexed(documentId: string) {
+      const doc = await prisma.document.findUniqueOrThrow({
+        where: { id: documentId },
+      });
+      await prisma.document.update({
+        where: { id: documentId },
+        data: {
+          embeddingStatus: 'READY',
+          embeddedContentHash: hashContent(doc.content),
+        },
+      });
+      return doc;
+    }
+
+    it('resets to PENDING when the content actually changes', async () => {
+      const before = await markIndexed(aliceDocId);
+
+      const res = await request(server)
+        .patch(`/api/v1/orgs/${orgA}/documents/${aliceDocId}`)
+        .set(auth(aliceToken))
+        .send({ version: before.version, content: 'genuinely new text' })
+        .expect(200);
+
+      expect(res.body.embeddingStatus).toBe('PENDING');
+
+      // The record of what was actually embedded survives, which is what makes
+      // contentHash != embeddedContentHash mean "stale" rather than "unknown".
+      const row = await prisma.document.findUniqueOrThrow({
+        where: { id: aliceDocId },
+      });
+      expect(row.embeddedContentHash).toBe(hashContent(before.content));
+      expect(row.contentHash).toBe(hashContent('genuinely new text'));
+    });
+
+    it('stays READY when only the title changes', async () => {
+      const before = await markIndexed(aliceDocId);
+
+      const res = await request(server)
+        .patch(`/api/v1/orgs/${orgA}/documents/${aliceDocId}`)
+        .set(auth(aliceToken))
+        .send({ version: before.version, title: 'Renamed only' })
+        .expect(200);
+
+      expect(res.body.embeddingStatus).toBe('READY');
+      expect(res.body.title).toBe('Renamed only');
+    });
+
+    it('stays READY when identical content is resent', async () => {
+      // A client that PATCHes the whole document on every save would otherwise
+      // re-embed on every keystroke-save that changed nothing.
+      const before = await markIndexed(aliceDocId);
+
+      const res = await request(server)
+        .patch(`/api/v1/orgs/${orgA}/documents/${aliceDocId}`)
+        .set(auth(aliceToken))
+        .send({ version: before.version, content: before.content })
+        .expect(200);
+
+      expect(res.body.embeddingStatus).toBe('READY');
+    });
+  });
+
+  describe('pagination', () => {
+    const titles = ['page-1', 'page-2', 'page-3', 'page-4', 'page-5'];
+
+    beforeAll(async () => {
+      for (const title of titles) {
+        await request(server)
+          .post(`/api/v1/orgs/${orgA}/documents`)
+          .set(auth(aliceToken))
+          .send({ title, content: title })
+          .expect(201);
+      }
+    });
+
+    it('walks every document exactly once across pages', async () => {
+      const seen: string[] = [];
+      let cursor: string | null = null;
+      let pages = 0;
+
+      do {
+        const res: request.Response = await request(server)
+          .get(`/api/v1/orgs/${orgA}/documents`)
+          .query({ limit: 2, ...(cursor ? { cursor } : {}) })
+          .set(auth(aliceToken))
+          .expect(200);
+
+        seen.push(...(res.body.data as ListedDocument[]).map((d) => d.id));
+        cursor = res.body.nextCursor as string | null;
+        pages += 1;
+        expect(pages).toBeLessThan(10); // guard against a cursor that never advances
+      } while (cursor);
+
+      // No duplicates and no omissions — the property offset pagination loses
+      // under concurrent inserts, and the tiebreaker earns its keep when several
+      // documents share a creation millisecond.
+      expect(new Set(seen).size).toBe(seen.length);
+
+      const total = await prisma.document.count({ where: { orgId: orgA } });
+      expect(seen.length).toBe(total);
+    });
+
+    it('returns newest first', async () => {
+      const res = await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents`)
+        .query({ limit: 3 })
+        .set(auth(aliceToken))
+        .expect(200);
+
+      const dates = (res.body.data as ListedDocument[]).map((d) =>
+        new Date(d.createdAt).getTime(),
+      );
+      expect([...dates].sort((a, b) => b - a)).toEqual(dates);
+    });
+
+    it('400s a malformed cursor instead of silently restarting', async () => {
+      await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents`)
+        .query({ cursor: 'not-a-real-cursor' })
+        .set(auth(aliceToken))
+        .expect(400);
+    });
+
+    it('400s a limit above the maximum', async () => {
+      await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents`)
+        .query({ limit: 1000 })
+        .set(auth(aliceToken))
+        .expect(400);
+    });
+  });
+
+  describe('size limits', () => {
+    it('accepts a maximum-length ASCII document', async () => {
+      const content = 'x'.repeat(MAX_CONTENT_LENGTH);
+
+      const res = await request(server)
+        .post(`/api/v1/orgs/${orgA}/documents`)
+        .set(auth(aliceToken))
+        .send({ title: 'A very long document', content })
+        .expect(201);
+
+      expect(res.body.content).toHaveLength(MAX_CONTENT_LENGTH);
+    });
+
+    it('applies the character limit by characters, not by bytes', async () => {
+      // The case that motivated raising JSON_BODY_LIMIT, and it is not the one
+      // you'd guess. A maximum-length ASCII document is ~100kB and slips under
+      // Express's 102,400-byte default; 50,000 Japanese characters — half the
+      // documented limit — is ~150kB and did not. The default therefore capped
+      // documents *by language*, and reported it as a bare 413 that said nothing
+      // about the document at all.
+      const content = '日'.repeat(MAX_CONTENT_LENGTH / 2);
+      expect(Buffer.byteLength(content, 'utf8')).toBeGreaterThan(100 * 1024);
+
+      const res = await request(server)
+        .post(`/api/v1/orgs/${orgA}/documents`)
+        .set(auth(aliceToken))
+        .send({ title: '日本語ドキュメント', content })
+        .expect(201);
+
+      expect(res.body.content).toHaveLength(MAX_CONTENT_LENGTH / 2);
+    });
+
+    it('rejects oversize content as a 400 naming the field, not a parser-level 413', async () => {
+      // JSON_BODY_LIMIT sits above MAX_CONTENT_LENGTH precisely so this request
+      // reaches class-validator and gets a usable message.
+      const res = await request(server)
+        .post(`/api/v1/orgs/${orgA}/documents`)
+        .set(auth(aliceToken))
+        .send({
+          title: 'Too long',
+          content: 'x'.repeat(MAX_CONTENT_LENGTH + 1),
+        })
+        .expect(400);
+
+      expect(JSON.stringify(res.body.message)).toMatch(/content/);
+    });
+
+    it('rejects an oversize title', async () => {
+      await request(server)
+        .post(`/api/v1/orgs/${orgA}/documents`)
+        .set(auth(aliceToken))
+        .send({ title: 'x'.repeat(MAX_TITLE_LENGTH + 1), content: 'short' })
+        .expect(400);
+    });
+  });
+
+  describe('delete', () => {
+    it('deletes a document and then reports it missing', async () => {
+      const created = await request(server)
+        .post(`/api/v1/orgs/${orgA}/documents`)
+        .set(auth(aliceToken))
+        .send({ title: 'Temporary', content: 'delete me' })
+        .expect(201);
+
+      await request(server)
+        .delete(`/api/v1/orgs/${orgA}/documents/${created.body.id}`)
+        .set(auth(aliceToken))
+        .expect(204);
+
+      await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents/${created.body.id}`)
+        .set(auth(aliceToken))
+        .expect(404);
+    });
+  });
+});

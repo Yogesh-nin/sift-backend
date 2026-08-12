@@ -7,6 +7,7 @@ import { App } from 'supertest/types';
 import { AppModule } from '../../../src/app.module';
 import { AllExceptionsFilter } from '../../../src/common/filters/all-exceptions.filter';
 import { setupTrustProxy } from '../../../src/common/trust-proxy';
+import { setupBodyLimits } from '../../../src/common/body-limits';
 import { MailerService } from '../../../src/common/mailer/mailer.service';
 import { InMemoryMailerService } from './in-memory-mailer';
 
@@ -32,6 +33,9 @@ export async function createTestApp(): Promise<INestApplication<App>> {
   // A no-op unless TRUST_PROXY is set, but it stays here so this bootstrap keeps
   // matching main.ts rather than drifting the moment someone configures it.
   setupTrustProxy(app, app.get(ConfigService));
+  // Without this the suite would parse bodies at Express's 100kb default while
+  // production parses at 4mb, so a document-size test here would prove nothing.
+  setupBodyLimits(app);
   app.use(helmet());
   app.setGlobalPrefix('api/v1');
   app.useGlobalPipes(

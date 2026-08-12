@@ -25,6 +25,16 @@ enum MessageRole {
   ASSISTANT
 }
 
+/// Where a document stands relative to its embeddings. Written by the document
+/// write path (which can only ever move a document *back* to PENDING) and by the
+/// M3 embedding worker (which owns every other transition).
+enum EmbeddingStatus {
+  PENDING
+  PROCESSING
+  READY
+  FAILED
+}
+
 model Organization {
   id           String        @id @default(cuid())
   name         String
@@ -138,6 +148,21 @@ model Document {
   title       String
   content     String
   createdById String
+  /// Bumped on every successful update. An update supplies the version it read and
+  /// the write is a compare-and-swap on it, so two people editing the same document
+  /// from the same starting point produce one success and one 409 rather than a
+  /// silent lost update (see docs/decisions.md D-51).
+  version     Int      @default(1)
+  /// SHA-256 of `content`. Makes "did the content actually change" a fact the write
+  /// path can check rather than infer from the request body — a PATCH that resends
+  /// identical content, or touches only the title, must not invalidate embeddings.
+  contentHash String
+  /// The `contentHash` the current chunk rows were generated from. Null until the
+  /// document has ever been embedded. `contentHash != embeddedContentHash` is the
+  /// definition of "stale" — the state that must never be silently tolerated
+  /// (see CLAUDE.md; re-embedding on edit is non-negotiable).
+  embeddedContentHash String?
+  embeddingStatus     EmbeddingStatus @default(PENDING)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
@@ -145,7 +170,10 @@ model Document {
   createdBy User         @relation("DocumentCreatedBy", fields: [createdById], references: [id])
   chunks    Chunk[]
 
-  @@index([orgId])
+  /// Ordered to serve the list endpoint's keyset pagination directly: filter on
+  /// orgId, then walk (createdAt, id) descending. A plain @@index([orgId]) would
+  /// leave the sort to be done in memory over the whole tenant.
+  @@index([orgId, createdAt, id])
   /// Redundant against the primary key on its own — it exists purely so `chunks` can
   /// point a composite foreign key at (id, orgId), which is what makes a chunk unable
   /// to claim an organization its document doesn't belong to.

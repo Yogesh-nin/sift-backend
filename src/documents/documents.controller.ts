@@ -1,0 +1,219 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  Param,
+  Patch,
+  Post,
+  Query,
+} from '@nestjs/common';
+import {
+  ApiBearerAuth,
+  ApiOperation,
+  ApiParam,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger';
+import { DocumentsService } from './documents.service';
+import { CreateDocumentDto } from './dto/create-document.dto';
+import { UpdateDocumentDto } from './dto/update-document.dto';
+import { ListDocumentsQueryDto } from './dto/list-documents-query.dto';
+import {
+  DocumentDto,
+  PaginatedDocumentsDto,
+} from './dto/document-response.dto';
+import { ErrorResponseDto } from '../common/dto/error-response.dto';
+import { CurrentUser } from '../common/decorators/current-user.decorator';
+import { CurrentOrg } from '../common/decorators/current-org.decorator';
+import type {
+  AuthenticatedUser,
+  OrgContext,
+} from '../common/types/request-context';
+
+/**
+ * Documents are nested under `/orgs/:orgId` rather than living at a flat
+ * `/documents?orgId=`, and that is forced by the guard design rather than chosen
+ * for tidiness: `OrgMembershipGuard` is registered globally and keys off the
+ * presence of an `:orgId` route param (D-44). A flat route would sail past it
+ * unverified, and `@CurrentOrg()` would then throw a 500 — which is the failure
+ * mode that decorator exists to produce, but it means the flat shape simply
+ * cannot work here.
+ *
+ * So no `@UseGuards` appears below. Membership is verified before any handler
+ * runs, `@CurrentOrg()` yields an org id that has already been checked against
+ * the caller's memberships, and `orgId` is never read from the body or query.
+ *
+ * Note there is no `@Roles()` either: any member may write documents, and the
+ * "author, admin, or owner" rule for *editing* one depends on who wrote it, which
+ * `RolesGuard` cannot express. That check lives in the service — see
+ * document-permissions.ts.
+ */
+@ApiTags('documents')
+@ApiBearerAuth('bearer')
+@ApiResponse({
+  status: 401,
+  description: 'Missing, expired, or invalid token.',
+  type: ErrorResponseDto,
+})
+@ApiResponse({
+  status: 403,
+  description: 'Caller is not a member of this organization.',
+  type: ErrorResponseDto,
+})
+@ApiParam({
+  name: 'orgId',
+  description: 'Verified against the caller’s memberships on every request.',
+})
+@Controller('orgs/:orgId/documents')
+export class DocumentsController {
+  constructor(private readonly documentsService: DocumentsService) {}
+
+  @Post()
+  @ApiOperation({
+    summary: 'Create a document',
+    description:
+      'Any member of the organization may create documents. The new document starts with `embeddingStatus: PENDING` — it is searchable by title immediately, but will not appear in semantic search until the embedding job has run.',
+  })
+  @ApiResponse({
+    status: 201,
+    description: 'The created document.',
+    type: DocumentDto,
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Title or content failed validation (see the field limits).',
+    type: ErrorResponseDto,
+  })
+  create(
+    @CurrentOrg() org: OrgContext,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: CreateDocumentDto,
+  ) {
+    return this.documentsService.create(org.orgId, user.id, dto);
+  }
+
+  @Get()
+  @ApiOperation({
+    summary: 'List documents, newest first',
+    description:
+      'Cursor-paginated over creation time. **`content` is omitted** — fetch a document by id to read it.\n\nFollow `nextCursor` to walk pages; a `null` cursor means the end. Because the cursor is anchored to a row rather than an offset, documents created while you paginate will not shift rows between pages.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'One page of documents.',
+    type: PaginatedDocumentsDto,
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Malformed cursor, or a limit outside the allowed range.',
+    type: ErrorResponseDto,
+  })
+  list(@CurrentOrg() org: OrgContext, @Query() query: ListDocumentsQueryDto) {
+    return this.documentsService.list(org.orgId, query);
+  }
+
+  @Get(':documentId')
+  @ApiParam({ name: 'documentId' })
+  @ApiOperation({
+    summary: 'Read a document, including its content',
+    description:
+      'Any member of the organization may read any of its documents — there are no per-document permissions.',
+  })
+  @ApiResponse({ status: 200, description: 'The document.', type: DocumentDto })
+  @ApiResponse({
+    status: 404,
+    description:
+      'No document with that id in this organization. A document belonging to a different organization is reported the same way, so this response reveals nothing about other tenants.',
+    type: ErrorResponseDto,
+  })
+  findOne(
+    @CurrentOrg() org: OrgContext,
+    @Param('documentId') documentId: string,
+  ) {
+    return this.documentsService.findOne(org.orgId, documentId);
+  }
+
+  @Patch(':documentId')
+  @ApiParam({ name: 'documentId' })
+  @ApiOperation({
+    summary: 'Update a document',
+    description:
+      'The author, or any ADMIN/OWNER, may edit a document.\n\n**`version` is required.** Send the version you read; if someone else has saved since, the request is rejected with `409` rather than silently overwriting their edit.\n\nChanging the content resets `embeddingStatus` to `PENDING` so the document is re-indexed. Editing only the title, or resending identical content, deliberately does not — stale embeddings and needless re-embedding are both bugs.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The updated document.',
+    type: DocumentDto,
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Missing `version`, or a field failed validation.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 403,
+    description:
+      'Caller is not a member, or is a MEMBER who did not write this document.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'No document with that id in this organization.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 409,
+    description:
+      'The document changed since the supplied `version` — reload and reapply.',
+    type: ErrorResponseDto,
+  })
+  update(
+    @CurrentOrg() org: OrgContext,
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('documentId') documentId: string,
+    @Body() dto: UpdateDocumentDto,
+  ) {
+    return this.documentsService.update(
+      org.orgId,
+      user.id,
+      org.role,
+      documentId,
+      dto,
+    );
+  }
+
+  @Delete(':documentId')
+  @HttpCode(204)
+  @ApiParam({ name: 'documentId' })
+  @ApiOperation({
+    summary: 'Delete a document',
+    description:
+      'The author, or any ADMIN/OWNER. Permanent — the document and its embedding chunks are removed, and there is no trash to restore from.',
+  })
+  @ApiResponse({ status: 204, description: 'Document deleted.' })
+  @ApiResponse({
+    status: 403,
+    description:
+      'Caller is not a member, or is a MEMBER who did not write this document.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'No document with that id in this organization.',
+    type: ErrorResponseDto,
+  })
+  remove(
+    @CurrentOrg() org: OrgContext,
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('documentId') documentId: string,
+  ) {
+    return this.documentsService.remove(
+      org.orgId,
+      user.id,
+      org.role,
+      documentId,
+    );
+  }
+}
