@@ -146,11 +146,28 @@ model Document {
   chunks    Chunk[]
 
   @@index([orgId])
+  /// Redundant against the primary key on its own — it exists purely so `chunks` can
+  /// point a composite foreign key at (id, orgId), which is what makes a chunk unable
+  /// to claim an organization its document doesn't belong to.
+  @@unique([id, orgId])
   @@map("documents")
 }
 
+/// Chunks carry `orgId` directly even though it is derivable through `documentId`.
+///
+/// Every other tenant-owned model has the column; this one reached its tenant only
+/// by joining `documents`, and it is the one table whose main query — an approximate
+/// nearest-neighbour scan — is hand-written SQL living outside Prisma's typed
+/// surface. `ORDER BY embedding <=> $1 LIMIT k` has no natural place to hang a join,
+/// which makes "forgot the tenant filter" a one-line mistake with no type error.
+///
+/// The composite foreign key is what keeps the denormalisation honest: `orgId` is
+/// not an independent column the service layer has to remember to set correctly, it
+/// is half of the key pointing at the parent document. A chunk claiming an
+/// organization its document doesn't belong to is rejected by Postgres.
 model Chunk {
   id         String                 @id @default(cuid())
+  orgId      String
   documentId String
   content    String
   // Gemini text-embedding-004 produces 768-dim vectors.
@@ -159,9 +176,10 @@ model Chunk {
   tokenCount Int
   createdAt  DateTime               @default(now())
 
-  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  document Document @relation(fields: [documentId, orgId], references: [id, orgId], onDelete: Cascade)
 
   @@index([documentId])
+  @@index([orgId])
   @@map("chunks")
 }
 
