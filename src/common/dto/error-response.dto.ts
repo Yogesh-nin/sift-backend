@@ -1,4 +1,4 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 /**
  * The single error shape every failed request returns, produced by
@@ -25,4 +25,13 @@ export class ErrorResponseDto {
 
   @ApiProperty({ example: 'Conflict', description: 'Status text.' })
   error: string;
+
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    example: { currentVersion: 4 },
+    description:
+      'Machine-readable context for errors where the prose alone forces the client into another round trip. Present only where the endpoint documents it — see `PATCH /orgs/:orgId/documents/:documentId`, whose `409` carries `currentVersion`.\n\nOpt-in rather than a general passthrough of the thrown exception: an error body is the one response nobody inspects closely, and "whatever the exception happened to carry" is how internals end up on the wire.',
+  })
+  details?: Record<string, unknown>;
 }

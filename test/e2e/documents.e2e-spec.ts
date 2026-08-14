@@ -20,6 +20,7 @@ interface ListedDocument {
   id: string;
   title: string;
   createdAt: string;
+  updatedAt: string;
 }
 
 /**
@@ -32,7 +33,7 @@ interface ListedDocument {
  * Request budget for this file — global 100/min, signup 10/min:
  *   signup : 3 (alice, bob-via-invite, mallory)   -> 7 spare
  *   login  : 0
- *   other  : ~45, well under the global 100
+ *   other  : ~65, under the global 100 but no longer by much — count before adding
  *
  * Bob signs up *with an invitation token*, which both puts him in Alice's org as
  * a MEMBER and verifies his address (holding a token mailed to it is proof), so
@@ -148,6 +149,8 @@ describe('Documents (e2e)', () => {
         embeddingStatus: 'PENDING',
       });
       expect(res.body.createdBy.id).toBe(aliceUserId);
+      // Nobody has edited it, and the API says so rather than repeating the author.
+      expect(res.body.updatedBy).toBeNull();
 
       aliceDocId = res.body.id;
     });
@@ -163,6 +166,29 @@ describe('Documents (e2e)', () => {
       expect(res.body.createdBy).not.toHaveProperty('passwordHash');
       const author = res.body.createdBy as Record<string, unknown>;
       expect(Object.keys(author).sort()).toEqual(['email', 'id', 'name']);
+    });
+
+    it('projects the editor through the same three fields as the author', async () => {
+      // `updatedBy` is a second User relation, which means a second chance to
+      // serialize a password hash. Same projection, asserted separately.
+      const created = await request(server)
+        .post(`/api/v1/orgs/${orgA}/documents`)
+        .set(auth(aliceToken))
+        .send({ title: 'Edited once', content: 'v1' })
+        .expect(201);
+
+      const updated = await request(server)
+        .patch(`/api/v1/orgs/${orgA}/documents/${created.body.id}`)
+        .set(auth(aliceToken))
+        .send({ version: 1, content: 'v2' })
+        .expect(200);
+
+      expect(updated.body.updatedBy.id).toBe(aliceUserId);
+      expect(Object.keys(updated.body.updatedBy as object).sort()).toEqual([
+        'email',
+        'id',
+        'name',
+      ]);
     });
 
     it('omits content from the list, but not from the detail view', async () => {
@@ -311,6 +337,10 @@ describe('Documents (e2e)', () => {
         .expect(409);
 
       expect(res.body.message).toMatch(/modified since/i);
+      // The client's next move is to show the user what it is *now* and offer to
+      // retry against it. Without this it would need another GET to find out.
+      expect(res.body.details.currentVersion).toBe(2);
+      expect(res.body.details.updatedAt).toEqual(expect.any(String));
     });
 
     it('did not apply the rejected write', async () => {
@@ -469,6 +499,144 @@ describe('Documents (e2e)', () => {
         .query({ limit: 1000 })
         .set(auth(aliceToken))
         .expect(400);
+    });
+  });
+
+  describe('title search', () => {
+    it('matches a title substring, case-insensitively', async () => {
+      const res = await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents`)
+        .query({ q: 'PAGE-' })
+        .set(auth(aliceToken))
+        .expect(200);
+
+      const titles = (res.body.data as ListedDocument[]).map((d) => d.title);
+      expect(titles.length).toBeGreaterThanOrEqual(5);
+      expect(titles.every((t) => t.toLowerCase().includes('page-'))).toBe(true);
+    });
+
+    it('does not search across organizations', async () => {
+      // The search predicate is an *additional* filter, never a replacement for
+      // the tenant one — the failure mode this guards is a `where` that got
+      // rebuilt around `q` and dropped `orgId`.
+      const res = await request(server)
+        .get(`/api/v1/orgs/${orgB}/documents`)
+        .query({ q: 'page-' })
+        .set(auth(malloryToken))
+        .expect(200);
+
+      expect(res.body.data).toHaveLength(0);
+    });
+
+    it('treats a whitespace-only query as no filter at all', async () => {
+      const res = await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents`)
+        .query({ q: '   ' })
+        .set(auth(aliceToken))
+        .expect(200);
+
+      expect((res.body.data as ListedDocument[]).length).toBeGreaterThan(0);
+    });
+
+    it('400s a query longer than the longest possible title', async () => {
+      await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents`)
+        .query({ q: 'x'.repeat(MAX_TITLE_LENGTH + 1) })
+        .set(auth(aliceToken))
+        .expect(400);
+    });
+  });
+
+  describe('sort order', () => {
+    it('orders by last update when asked', async () => {
+      const res = await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents`)
+        .query({ sort: 'updated', limit: 5 })
+        .set(auth(aliceToken))
+        .expect(200);
+
+      const dates = (res.body.data as ListedDocument[]).map((d) =>
+        new Date(d.updatedAt).getTime(),
+      );
+      expect([...dates].sort((a, b) => b - a)).toEqual(dates);
+    });
+
+    it('400s a cursor replayed against the other ordering', async () => {
+      // The whole reason the sort lives inside the cursor. Reinterpreting a
+      // position from one ordering under another still returns rows — just the
+      // wrong ones, skipping some and repeating others, with no error anywhere.
+      const first = await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents`)
+        .query({ limit: 1 })
+        .set(auth(aliceToken))
+        .expect(200);
+
+      await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents`)
+        .query({ limit: 1, sort: 'updated', cursor: first.body.nextCursor })
+        .set(auth(aliceToken))
+        .expect(400);
+    });
+
+    it('400s an unknown sort name rather than falling back to the default', async () => {
+      await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents`)
+        .query({ sort: 'sideways' })
+        .set(auth(aliceToken))
+        .expect(400);
+    });
+
+    it('walks every document exactly once under the updated ordering too', async () => {
+      const seen: string[] = [];
+      let cursor: string | null = null;
+      let pages = 0;
+
+      do {
+        const res: request.Response = await request(server)
+          .get(`/api/v1/orgs/${orgA}/documents`)
+          .query({ limit: 3, sort: 'updated', ...(cursor ? { cursor } : {}) })
+          .set(auth(aliceToken))
+          .expect(200);
+
+        seen.push(...(res.body.data as ListedDocument[]).map((d) => d.id));
+        cursor = res.body.nextCursor as string | null;
+        pages += 1;
+        expect(pages).toBeLessThan(15);
+      } while (cursor);
+
+      expect(new Set(seen).size).toBe(seen.length);
+      const total = await prisma.document.count({ where: { orgId: orgA } });
+      expect(seen.length).toBe(total);
+    });
+  });
+
+  describe('organization counts', () => {
+    it('reports a document count a paginated client could not compute', async () => {
+      const res = await request(server)
+        .get(`/api/v1/orgs/${orgA}`)
+        .set(auth(aliceToken))
+        .expect(200);
+
+      const total = await prisma.document.count({ where: { orgId: orgA } });
+      expect(res.body.documentCount).toBe(total);
+      expect(res.body.memberCount).toBe(2); // Alice and Bob
+      expect(res.body.documentLimit).toBeGreaterThan(0);
+    });
+
+    it('is readable by a MEMBER, not just admins', async () => {
+      await request(server)
+        .get(`/api/v1/orgs/${orgA}`)
+        .set(auth(bobToken))
+        .expect(200);
+    });
+
+    it("403s a non-member asking for another org's counts", async () => {
+      // Counts are a small leak but a real one: document volume is business
+      // intelligence about another tenant.
+      await request(server)
+        .get(`/api/v1/orgs/${orgA}`)
+        .set(auth(malloryToken))
+        .expect(403);
     });
   });
 

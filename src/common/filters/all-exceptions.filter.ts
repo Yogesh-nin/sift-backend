@@ -17,6 +17,31 @@ interface ErrorBody {
   statusCode: number;
   message: string | string[];
   error: string;
+  /**
+   * Machine-readable context, present only when the thrower explicitly supplied
+   * it (`throw new ConflictException({ message, error, details })`).
+   *
+   * An allowlist of one key rather than spreading the exception payload: a filter
+   * that forwards every unrecognised property is how a stack trace, a Prisma
+   * `meta`, or an internal id reaches a client through an error nobody was
+   * reading closely.
+   */
+  details?: Record<string, unknown>;
+}
+
+/** Narrows the opt-in `details` key without trusting its shape. */
+function detailsOf(payload: Record<string, unknown>): {
+  details?: Record<string, unknown>;
+} {
+  const { details } = payload;
+  if (
+    typeof details !== 'object' ||
+    details === null ||
+    Array.isArray(details)
+  ) {
+    return {};
+  }
+  return { details: details as Record<string, unknown> };
 }
 
 /**
@@ -86,6 +111,9 @@ export class AllExceptionsFilter implements ExceptionFilter {
       statusCode,
       message: (record.message ?? exception.message) as string | string[],
       error: (record.error ?? exception.name) as string,
+      // Spread rather than `details: record.details`, so the key is absent from
+      // the JSON entirely when unset instead of serializing as `"details": null`.
+      ...detailsOf(record),
     };
   }
 

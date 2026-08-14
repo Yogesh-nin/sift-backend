@@ -1,7 +1,10 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   NotFoundException,
 } from '@nestjs/common';
 import { DocumentsService } from './documents.service';
@@ -9,6 +12,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { EmbeddingStatus, Role } from '../generated/prisma/enums';
 import { hashContent } from './content-hash';
 import { encodeCursor } from './document-cursor';
+import { MAX_DOCUMENTS_PER_ORG } from './documents.constants';
 
 const ORG = 'org-a';
 const OTHER_ORG = 'org-b';
@@ -21,6 +25,7 @@ describe('DocumentsService', () => {
   let prisma: {
     document: {
       create: jest.Mock;
+      count: jest.Mock;
       findMany: jest.Mock;
       findFirst: jest.Mock;
       updateMany: jest.Mock;
@@ -32,6 +37,9 @@ describe('DocumentsService', () => {
     prisma = {
       document: {
         create: jest.fn(),
+        // Every create checks the org's quota first, so this needs a default that
+        // is under the ceiling or every create test fails on the wrong assertion.
+        count: jest.fn().mockResolvedValue(0),
         findMany: jest.fn(),
         findFirst: jest.fn(),
         updateMany: jest.fn(),
@@ -97,17 +105,69 @@ describe('DocumentsService', () => {
       expect(data.embeddedContentHash).toBeUndefined();
       expect(data.embeddingStatus).toBeUndefined();
     });
+
+    it('leaves updatedById null on a document nobody has edited', async () => {
+      prisma.document.create.mockResolvedValue({ id: DOC });
+
+      await service.create(ORG, AUTHOR, { title: 't', content: 'c' });
+
+      // Seeding this with the author would make "last edited by" a restatement of
+      // "created by", and there would be no way to tell an unedited document from
+      // one the author edited afterwards.
+      const { data } = prisma.document.create.mock.calls[0][0];
+      expect(data.updatedById).toBeUndefined();
+    });
+
+    describe('quota', () => {
+      it('refuses a create once the org is at its ceiling', async () => {
+        prisma.document.count.mockResolvedValue(MAX_DOCUMENTS_PER_ORG);
+
+        await expect(
+          service.create(ORG, AUTHOR, { title: 't', content: 'c' }),
+        ).rejects.toThrow(HttpException);
+        expect(prisma.document.create).not.toHaveBeenCalled();
+      });
+
+      it('answers 402, never 403', async () => {
+        // 403 on an org-scoped route means "not a member", which clients act on by
+        // redirecting to the org picker. Answering a quota with it would eject a
+        // legitimate member and blame membership for a billing limit.
+        prisma.document.count.mockResolvedValue(MAX_DOCUMENTS_PER_ORG);
+
+        await expect(
+          service.create(ORG, AUTHOR, { title: 't', content: 'c' }),
+        ).rejects.toMatchObject({ status: HttpStatus.PAYMENT_REQUIRED });
+      });
+
+      it('counts only this org, not every document in the database', async () => {
+        await service.create(ORG, AUTHOR, { title: 't', content: 'c' });
+
+        expect(prisma.document.count).toHaveBeenCalledWith({
+          where: { orgId: ORG },
+        });
+      });
+
+      it('allows the create that lands exactly on the last slot', async () => {
+        prisma.document.count.mockResolvedValue(MAX_DOCUMENTS_PER_ORG - 1);
+        prisma.document.create.mockResolvedValue({ id: DOC });
+
+        await expect(
+          service.create(ORG, AUTHOR, { title: 't', content: 'c' }),
+        ).resolves.toBeDefined();
+      });
+    });
   });
 
   describe('list', () => {
-    const row = (id: string, createdAt: Date) => ({
+    const row = (id: string, createdAt: Date, updatedAt = createdAt) => ({
       id,
       title: id,
       version: 1,
       embeddingStatus: EmbeddingStatus.PENDING,
       createdAt,
-      updatedAt: createdAt,
+      updatedAt,
       createdBy: { id: AUTHOR, name: null, email: 'a@example.com' },
+      updatedBy: null,
     });
 
     it('scopes to the org in the WHERE clause', async () => {
@@ -155,7 +215,9 @@ describe('DocumentsService', () => {
 
       expect(page.data.map((d) => d.id)).toEqual(['d1', 'd2']);
       // The cursor names the last *returned* row, not the probe.
-      expect(page.nextCursor).toBe(encodeCursor({ createdAt: base, id: 'd2' }));
+      expect(page.nextCursor).toBe(
+        encodeCursor({ sort: 'created', sortValue: base, id: 'd2' }),
+      );
     });
 
     it('returns a null cursor on the last page', async () => {
@@ -188,7 +250,11 @@ describe('DocumentsService', () => {
       prisma.document.findMany.mockResolvedValue([]);
 
       await service.list(ORG, {
-        cursor: encodeCursor({ createdAt, id: 'd2' }),
+        cursor: encodeCursor({
+          sort: 'created',
+          sortValue: createdAt,
+          id: 'd2',
+        }),
       });
 
       expect(prisma.document.findMany).toHaveBeenCalledWith(
@@ -210,11 +276,129 @@ describe('DocumentsService', () => {
       prisma.document.findMany.mockResolvedValue([]);
 
       await service.list(ORG, {
-        cursor: encodeCursor({ createdAt: new Date(), id: 'd2' }),
+        cursor: encodeCursor({
+          sort: 'created',
+          sortValue: new Date(),
+          id: 'd2',
+        }),
       });
 
       const { where } = prisma.document.findMany.mock.calls[0][0];
       expect(where.orgId).toBe(ORG);
+    });
+
+    describe('title search', () => {
+      it('filters case-insensitively on title only', async () => {
+        prisma.document.findMany.mockResolvedValue([]);
+
+        await service.list(ORG, { q: 'onboarding' });
+
+        const { where } = prisma.document.findMany.mock.calls[0][0];
+        expect(where.title).toEqual({
+          contains: 'onboarding',
+          mode: 'insensitive',
+        });
+        // Content is not searched here — that is M4's job, and a `contains` over
+        // 100kB bodies would be a very different performance story.
+        expect(where.content).toBeUndefined();
+      });
+
+      it('keeps the org filter while searching', async () => {
+        prisma.document.findMany.mockResolvedValue([]);
+
+        await service.list(ORG, { q: 'anything' });
+
+        expect(prisma.document.findMany.mock.calls[0][0].where.orgId).toBe(ORG);
+      });
+
+      it('applies no title filter when q is absent', async () => {
+        prisma.document.findMany.mockResolvedValue([]);
+
+        await service.list(ORG, {});
+
+        expect(
+          prisma.document.findMany.mock.calls[0][0].where.title,
+        ).toBeUndefined();
+      });
+    });
+
+    describe('sort order', () => {
+      it('walks createdAt by default', async () => {
+        prisma.document.findMany.mockResolvedValue([]);
+
+        await service.list(ORG, {});
+
+        expect(prisma.document.findMany.mock.calls[0][0].orderBy).toEqual([
+          { createdAt: 'desc' },
+          { id: 'desc' },
+        ]);
+      });
+
+      it('walks updatedAt when asked, keeping the id tiebreaker', async () => {
+        prisma.document.findMany.mockResolvedValue([]);
+
+        await service.list(ORG, { sort: 'updated' });
+
+        // The tiebreaker is not decoration: without it two documents saved in the
+        // same millisecond straddle a page boundary.
+        expect(prisma.document.findMany.mock.calls[0][0].orderBy).toEqual([
+          { updatedAt: 'desc' },
+          { id: 'desc' },
+        ]);
+      });
+
+      it('builds the keyset predicate over the column it is sorting by', async () => {
+        const updatedAt = new Date('2026-08-12T10:00:00.000Z');
+        prisma.document.findMany.mockResolvedValue([]);
+
+        await service.list(ORG, {
+          sort: 'updated',
+          cursor: encodeCursor({
+            sort: 'updated',
+            sortValue: updatedAt,
+            id: 'd2',
+          }),
+        });
+
+        const { where } = prisma.document.findMany.mock.calls[0][0];
+        expect(where.OR).toEqual([
+          { updatedAt: { lt: updatedAt } },
+          { updatedAt, id: { lt: 'd2' } },
+        ]);
+      });
+
+      it('mints a cursor from the sort column, not always createdAt', async () => {
+        const createdAt = new Date('2026-08-12T09:00:00.000Z');
+        const updatedAt = new Date('2026-08-12T11:00:00.000Z');
+        prisma.document.findMany.mockResolvedValue([
+          row('d1', createdAt, updatedAt),
+          row('d2', createdAt, updatedAt), // probe
+        ]);
+
+        const page = await service.list(ORG, { limit: 1, sort: 'updated' });
+
+        // Encoding createdAt here would hand the client a position that does not
+        // exist in the ordering it is walking.
+        expect(page.nextCursor).toBe(
+          encodeCursor({ sort: 'updated', sortValue: updatedAt, id: 'd1' }),
+        );
+      });
+
+      it('rejects a cursor minted under the other ordering', async () => {
+        prisma.document.findMany.mockResolvedValue([]);
+
+        await expect(
+          service.list(ORG, {
+            sort: 'updated',
+            cursor: encodeCursor({
+              sort: 'created',
+              sortValue: new Date(),
+              id: 'd2',
+            }),
+          }),
+        ).rejects.toThrow(BadRequestException);
+        expect(prisma.document.findMany).not.toHaveBeenCalled();
+      });
     });
   });
 
@@ -304,12 +488,62 @@ describe('DocumentsService', () => {
         .mockResolvedValueOnce(existing)
         // The re-check after the failed CAS: the row is still there, so this is a
         // conflict rather than a deletion.
-        .mockResolvedValue({ id: DOC });
+        .mockResolvedValue({ id: DOC, version: 7 });
       prisma.document.updateMany.mockResolvedValue({ count: 0 });
 
       await expect(
         service.update(ORG, AUTHOR, Role.MEMBER, DOC, { version: 1 }),
       ).rejects.toThrow(ConflictException);
+    });
+
+    it('tells the loser of the CAS what the version actually is now', async () => {
+      // Without this the client's only move on a 409 is another GET, and it still
+      // could not tell the user *what* changed underneath them.
+      const updatedAt = new Date('2026-08-12T12:00:00.000Z');
+      prisma.document.findFirst
+        .mockResolvedValueOnce(existing)
+        .mockResolvedValue({ id: DOC, version: 7, updatedAt });
+      prisma.document.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(
+        service.update(ORG, AUTHOR, Role.MEMBER, DOC, { version: 1 }),
+      ).rejects.toMatchObject({
+        response: { details: { currentVersion: 7, updatedAt } },
+      });
+    });
+
+    it('records who saved the edit', async () => {
+      prisma.document.findFirst
+        .mockResolvedValueOnce(existing)
+        .mockResolvedValue({ id: DOC });
+      prisma.document.updateMany.mockResolvedValue({ count: 1 });
+
+      await service.update(ORG, OTHER_USER, Role.ADMIN, DOC, {
+        version: 1,
+        title: 'Moderated',
+      });
+
+      const { data } = prisma.document.updateMany.mock.calls[0][0];
+      expect(data.updatedById).toBe(OTHER_USER);
+    });
+
+    it('records the editor on a title-only edit too', async () => {
+      // "Who last touched this" is a fact about the document regardless of which
+      // field moved — tying it to content changes only would leave a rename
+      // attributed to whoever last edited the body.
+      prisma.document.findFirst
+        .mockResolvedValueOnce(existing)
+        .mockResolvedValue({ id: DOC });
+      prisma.document.updateMany.mockResolvedValue({ count: 1 });
+
+      await service.update(ORG, AUTHOR, Role.MEMBER, DOC, {
+        version: 1,
+        title: 'Renamed',
+      });
+
+      expect(prisma.document.updateMany.mock.calls[0][0].data.updatedById).toBe(
+        AUTHOR,
+      );
     });
 
     it('returns 404, not 409, when the row was deleted mid-update', async () => {

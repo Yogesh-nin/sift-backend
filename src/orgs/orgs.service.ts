@@ -14,6 +14,7 @@ import { UpdateOrgDto } from './dto/update-org.dto';
 import { InviteMemberDto } from './dto/invite-member.dto';
 import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
 import { assertInvitationUsable } from './invitation-validation';
+import { MAX_DOCUMENTS_PER_ORG } from '../documents/documents.constants';
 
 const INVITATION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
@@ -59,6 +60,42 @@ export class OrgsService {
       where: { id: orgId },
       data: { name: dto.name },
     });
+  }
+
+  /**
+   * One organization plus its counts.
+   *
+   * `orgId` arrives verified by OrgMembershipGuard, so this reads by primary key —
+   * the org *is* the tenant boundary here, not a row inside one. The 404 is
+   * defensive: membership implies the organization exists.
+   *
+   * `_count` rather than two extra round trips, and rather than `include`ing the
+   * relations and taking `.length` — which would pull every membership row and
+   * every document row across the wire to produce two integers.
+   */
+  async getOrg(orgId: string) {
+    const org = await this.prisma.organization.findUnique({
+      where: { id: orgId },
+      select: {
+        id: true,
+        name: true,
+        plan: true,
+        createdAt: true,
+        updatedAt: true,
+        _count: { select: { memberships: true, documents: true } },
+      },
+    });
+    if (!org) {
+      throw new NotFoundException('Organization not found');
+    }
+
+    const { _count, ...rest } = org;
+    return {
+      ...rest,
+      memberCount: _count.memberships,
+      documentCount: _count.documents,
+      documentLimit: MAX_DOCUMENTS_PER_ORG,
+    };
   }
 
   async listMyOrgs(userId: string) {

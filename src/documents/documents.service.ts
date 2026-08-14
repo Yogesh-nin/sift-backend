@@ -1,17 +1,32 @@
 import {
   ConflictException,
+  HttpException,
+  HttpStatus,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { Prisma } from '../generated/prisma/client';
 import { EmbeddingStatus, Role } from '../generated/prisma/enums';
 import { CreateDocumentDto } from './dto/create-document.dto';
 import { UpdateDocumentDto } from './dto/update-document.dto';
 import { ListDocumentsQueryDto } from './dto/list-documents-query.dto';
 import { assertCanMutateDocument } from './document-permissions';
-import { decodeCursor, encodeCursor } from './document-cursor';
+import {
+  DEFAULT_DOCUMENT_SORT,
+  decodeCursor,
+  encodeCursor,
+  type DocumentCursor,
+  type DocumentSort,
+} from './document-cursor';
 import { hashContent } from './content-hash';
-import { DEFAULT_PAGE_SIZE } from './documents.constants';
+import {
+  DEFAULT_PAGE_SIZE,
+  MAX_DOCUMENTS_PER_ORG,
+} from './documents.constants';
+
+/** Author/editor projection. Never `include: { createdBy: true }` — see below. */
+const PERSON_SELECT = { id: true, name: true, email: true } as const;
 
 /**
  * Every field the API ever returns for a document, written out explicitly.
@@ -28,11 +43,45 @@ const SUMMARY_SELECT = {
   embeddingStatus: true,
   createdAt: true,
   updatedAt: true,
-  createdBy: { select: { id: true, name: true, email: true } },
+  createdBy: { select: PERSON_SELECT },
+  updatedBy: { select: PERSON_SELECT },
 } as const;
 
 /** The list endpoint's projection is the summary *without* `content` — see DocumentSummaryDto. */
 const DETAIL_SELECT = { ...SUMMARY_SELECT, content: true } as const;
+
+/**
+ * The "strictly past this point" half of the keyset walk, written out per sort
+ * order rather than with a computed key.
+ *
+ * A computed `{ [column]: … }` over a union of column names widens to an index
+ * signature, which Prisma's `WhereInput` rightly refuses — and casting past that
+ * would remove the one check that catches a column name the index doesn't cover.
+ */
+function keysetPredicate(cursor: DocumentCursor): Prisma.DocumentWhereInput {
+  const { sortValue, id } = cursor;
+  return cursor.sort === 'updated'
+    ? {
+        OR: [
+          { updatedAt: { lt: sortValue } },
+          { updatedAt: sortValue, id: { lt: id } },
+        ],
+      }
+    : {
+        OR: [
+          { createdAt: { lt: sortValue } },
+          { createdAt: sortValue, id: { lt: id } },
+        ],
+      };
+}
+
+function orderFor(
+  sort: DocumentSort,
+): Prisma.DocumentOrderByWithRelationInput[] {
+  return sort === 'updated'
+    ? [{ updatedAt: 'desc' }, { id: 'desc' }]
+    : [{ createdAt: 'desc' }, { id: 'desc' }];
+}
 
 /**
  * Documents are the first tenant-owned resource users create in bulk, so this is
@@ -55,6 +104,8 @@ export class DocumentsService {
   constructor(private readonly prisma: PrismaService) {}
 
   async create(orgId: string, createdById: string, dto: CreateDocumentDto) {
+    await this.assertUnderQuota(orgId);
+
     return this.prisma.document.create({
       data: {
         orgId,
@@ -62,6 +113,9 @@ export class DocumentsService {
         title: dto.title,
         content: dto.content,
         contentHash: hashContent(dto.content),
+        // `updatedById` stays null: nobody has edited this yet, and seeding it
+        // with the author would make "last edited by" meaningless (D-57).
+        //
         // embeddingStatus defaults to PENDING and embeddedContentHash stays null:
         // a brand-new document has no chunks, and saying otherwise would make it
         // invisible to search forever once M3 starts trusting these columns.
@@ -71,37 +125,42 @@ export class DocumentsService {
   }
 
   /**
-   * Keyset pagination over `(createdAt DESC, id DESC)`.
+   * Keyset pagination over `(<sort column> DESC, id DESC)`.
    *
    * The predicate is the lexicographic "strictly before this point" comparison
    * written out as an OR, because Prisma has no row-value syntax: either the
    * timestamp is older, or it ties and the id breaks the tie. The tiebreaker is
-   * not optional — `createdAt` is not unique, and two documents created in the
+   * not optional — neither timestamp is unique, and two documents written in the
    * same millisecond would otherwise straddle a page boundary and get dropped or
    * repeated.
    *
    * One row beyond the page is fetched to decide whether a next page exists,
    * which is why the client must follow `nextCursor` rather than infer more pages
    * from a full page.
+   *
+   * `q` filters on title with a case-insensitive `contains`, which is a sequential
+   * scan of whatever the `orgId` index narrowed to. That is deliberate and bounded
+   * rather than accidental: a knowledge base's per-tenant document count is small,
+   * and the real answer to searching *content* is M4's vector search, not a wider
+   * `LIKE`.
    */
   async list(orgId: string, query: ListDocumentsQueryDto) {
     const limit = query.limit ?? DEFAULT_PAGE_SIZE;
-    const cursor = query.cursor ? decodeCursor(query.cursor) : null;
+    const sort = query.sort ?? DEFAULT_DOCUMENT_SORT;
+    // Decoding with the *requested* sort is what rejects a cursor minted under
+    // the other ordering, instead of walking it and silently skipping rows.
+    const cursor = query.cursor ? decodeCursor(query.cursor, sort) : null;
 
     const rows = await this.prisma.document.findMany({
       where: {
         orgId,
-        ...(cursor
-          ? {
-              OR: [
-                { createdAt: { lt: cursor.createdAt } },
-                { createdAt: cursor.createdAt, id: { lt: cursor.id } },
-              ],
-            }
+        ...(query.q
+          ? { title: { contains: query.q, mode: 'insensitive' } }
           : {}),
+        ...(cursor ? keysetPredicate(cursor) : {}),
       },
       select: SUMMARY_SELECT,
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      orderBy: orderFor(sort),
       take: limit + 1,
     });
 
@@ -113,7 +172,11 @@ export class DocumentsService {
       data,
       nextCursor:
         hasMore && last
-          ? encodeCursor({ createdAt: last.createdAt, id: last.id })
+          ? encodeCursor({
+              sort,
+              sortValue: sort === 'updated' ? last.updatedAt : last.createdAt,
+              id: last.id,
+            })
           : null,
     };
   }
@@ -179,6 +242,10 @@ export class DocumentsService {
               embeddingStatus: EmbeddingStatus.PENDING,
             }
           : {}),
+        // Set on every accepted PATCH, including a title-only one: "who last
+        // touched this" is a fact about the document regardless of which field
+        // moved. A request that the CAS rejects never reaches here.
+        updatedById: actorUserId,
         version: { increment: 1 },
       },
     });
@@ -186,16 +253,26 @@ export class DocumentsService {
     if (result.count === 0) {
       // The CAS failed. Distinguish the two causes rather than guessing: the row
       // may also have been deleted between the read above and this write.
-      const stillExists = await this.prisma.document.findFirst({
+      const current = await this.prisma.document.findFirst({
         where: { id: documentId, orgId },
-        select: { id: true },
+        select: { id: true, version: true, updatedAt: true },
       });
-      if (!stillExists) {
+      if (!current) {
         throw new NotFoundException('Document not found');
       }
-      throw new ConflictException(
-        'This document has been modified since you loaded it — reload and reapply your changes',
-      );
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message:
+          'This document has been modified since you loaded it — reload and reapply your changes',
+        // Handed back so the client can show *what* it is now and offer to retry
+        // against it, rather than spending another round trip discovering that a
+        // 409 it already received means "GET me again".
+        details: {
+          currentVersion: current.version,
+          updatedAt: current.updatedAt,
+        },
+      });
     }
 
     return this.findOne(orgId, documentId);
@@ -226,5 +303,37 @@ export class DocumentsService {
     // filters that can be forgotten, against the one rule this project won't
     // compromise on. Chunks go with it via ON DELETE CASCADE.
     await this.prisma.document.deleteMany({ where: { id: documentId, orgId } });
+  }
+
+  /**
+   * Refuses a create once the organization is at its ceiling (D-56).
+   *
+   * A plain count-then-insert, not a serializable transaction. Two creates racing
+   * at the boundary can both pass and leave the org one over — which is the right
+   * trade here: this is a cost ceiling on background embedding work, not an
+   * invariant anything reads back, and paying for transaction escalation on every
+   * single document write to make the limit exact would cost more than the
+   * overshoot it prevents. Contrast `assertNotLastOwner`, where being off by one
+   * means an organization nobody can administer.
+   */
+  private async assertUnderQuota(orgId: string): Promise<void> {
+    const count = await this.prisma.document.count({ where: { orgId } });
+    if (count < MAX_DOCUMENTS_PER_ORG) {
+      return;
+    }
+
+    // `HttpException` with an explicit body rather than a named subclass: Nest
+    // ships no `PaymentRequiredException`, and the string form of the constructor
+    // would put "HttpException" in the `error` field where the envelope promises
+    // status text.
+    throw new HttpException(
+      {
+        statusCode: HttpStatus.PAYMENT_REQUIRED,
+        error: 'Payment Required',
+        message: `This organization has reached its limit of ${MAX_DOCUMENTS_PER_ORG} documents. Delete some to add more.`,
+        details: { limit: MAX_DOCUMENTS_PER_ORG },
+      },
+      HttpStatus.PAYMENT_REQUIRED,
+    );
   }
 }

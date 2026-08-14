@@ -7,14 +7,30 @@ describe('document cursor', () => {
     // timestamp match, so a codec that truncated to seconds would silently make
     // ties common and page boundaries unstable.
     const cursor = {
-      createdAt: new Date('2026-08-12T10:20:30.456Z'),
+      sort: 'created' as const,
+      sortValue: new Date('2026-08-12T10:20:30.456Z'),
       id: 'doc_abc123',
     };
 
-    const decoded = decodeCursor(encodeCursor(cursor));
+    const decoded = decodeCursor(encodeCursor(cursor), 'created');
 
-    expect(decoded.createdAt.toISOString()).toBe('2026-08-12T10:20:30.456Z');
+    expect(decoded.sortValue.toISOString()).toBe('2026-08-12T10:20:30.456Z');
     expect(decoded.id).toBe('doc_abc123');
+    expect(decoded.sort).toBe('created');
+  });
+
+  it('round-trips the updated ordering too', () => {
+    const decoded = decodeCursor(
+      encodeCursor({
+        sort: 'updated',
+        sortValue: new Date('2026-08-12T10:20:30.456Z'),
+        id: 'doc_xyz',
+      }),
+      'updated',
+    );
+
+    expect(decoded.sort).toBe('updated');
+    expect(decoded.id).toBe('doc_xyz');
   });
 
   it('produces a token with nothing readable in it', () => {
@@ -22,7 +38,8 @@ describe('document cursor', () => {
     // token is opaque *by contract*, so clients don't start parsing it and the
     // sort order stays changeable.
     const encoded = encodeCursor({
-      createdAt: new Date('2026-08-12T10:20:30.456Z'),
+      sort: 'created',
+      sortValue: new Date('2026-08-12T10:20:30.456Z'),
       id: 'doc_abc123',
     });
 
@@ -34,13 +51,42 @@ describe('document cursor', () => {
   });
 
   it('survives an id containing the separator', () => {
-    // cuid()s never contain '|', but splitting on the first separator rather than
-    // all of them means an id format change can't quietly corrupt pagination.
+    // cuid()s never contain '|', but consuming the remainder after the second
+    // separator — rather than splitting on all of them — means an id format
+    // change can't quietly corrupt pagination.
     const decoded = decodeCursor(
-      encodeCursor({ createdAt: new Date(0), id: 'weird|id|value' }),
+      encodeCursor({
+        sort: 'created',
+        sortValue: new Date(0),
+        id: 'weird|id|value',
+      }),
+      'created',
     );
 
     expect(decoded.id).toBe('weird|id|value');
+  });
+
+  /**
+   * The check that makes two sort orders safe to offer at all.
+   *
+   * A `(updatedAt, id)` position replayed against a `(createdAt, id)` walk is not
+   * merely wrong, it is wrong *quietly*: the comparison still type-checks and
+   * still returns rows, just the wrong ones — skipping some and repeating others.
+   * Rejecting the mismatch is what turns that into a client error someone can see.
+   */
+  it('refuses a cursor issued under the other sort order', () => {
+    const fromUpdated = encodeCursor({
+      sort: 'updated',
+      sortValue: new Date('2026-08-12T10:20:30.456Z'),
+      id: 'doc_abc123',
+    });
+
+    expect(() => decodeCursor(fromUpdated, 'created')).toThrow(
+      BadRequestException,
+    );
+    expect(() => decodeCursor(fromUpdated, 'created')).toThrow(
+      /different sort order/i,
+    );
   });
 
   describe('rejects rather than silently restarting', () => {
@@ -48,15 +94,28 @@ describe('document cursor', () => {
     // infinite loop that looks like a server repeating pages forever.
     it.each([
       ['not base64 at all', '!!!not-a-cursor!!!'],
-      ['missing the separator', Buffer.from('nopipe').toString('base64url')],
-      ['an unparseable date', Buffer.from('never|doc_1').toString('base64url')],
+      ['no separators', Buffer.from('nopipe').toString('base64url')],
+      [
+        'only one separator (the pre-sort cursor format)',
+        Buffer.from('2026-08-12T10:20:30.456Z|doc_1').toString('base64url'),
+      ],
+      [
+        'an unknown sort name',
+        Buffer.from('sideways|2026-08-12T10:20:30.456Z|doc_1').toString(
+          'base64url',
+        ),
+      ],
+      [
+        'an unparseable date',
+        Buffer.from('created|never|doc_1').toString('base64url'),
+      ],
       [
         'an empty id',
-        Buffer.from('2026-08-12T10:20:30.456Z|').toString('base64url'),
+        Buffer.from('created|2026-08-12T10:20:30.456Z|').toString('base64url'),
       ],
       ['empty after decoding', Buffer.from('').toString('base64url')],
     ])('%s', (_label, raw) => {
-      expect(() => decodeCursor(raw)).toThrow(BadRequestException);
+      expect(() => decodeCursor(raw, 'created')).toThrow(BadRequestException);
     });
   });
 });

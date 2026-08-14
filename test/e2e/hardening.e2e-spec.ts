@@ -93,6 +93,10 @@ describe('Security hardening (e2e)', () => {
         .send({ token: 'whatever' })
         .expect(401);
 
+      // `toEqual` is exact on purpose: an error nobody was reading closely is how
+      // a stack trace or a Prisma `meta` reaches a client. `details` must be
+      // absent here, not present-and-null — the filter omits the key entirely
+      // unless the thrower opted in.
       expect(res.body).toEqual({
         statusCode: 401,
         message: expect.anything(),
@@ -151,14 +155,19 @@ describe('Security hardening (e2e)', () => {
       expect(paths.every((p) => p.startsWith('/api/v1/'))).toBe(true);
 
       // The documented error envelope must match what AllExceptionsFilter returns.
+      // `details` is optional and opt-in — a thrower has to supply it explicitly,
+      // and the filter allowlists that one key rather than spreading the payload.
       const errorSchema = document.components?.schemas?.ErrorResponseDto as {
         properties?: Record<string, unknown>;
+        required?: string[];
       };
       expect(Object.keys(errorSchema?.properties ?? {}).sort()).toEqual([
+        'details',
         'error',
         'message',
         'statusCode',
       ]);
+      expect(errorSchema?.required ?? []).not.toContain('details');
     });
 
     it('declares the org-scoped 403 that proves tenant isolation is part of the contract', () => {

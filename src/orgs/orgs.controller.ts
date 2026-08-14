@@ -21,6 +21,7 @@ import { UpdateOrgDto } from './dto/update-org.dto';
 import { InviteMemberDto } from './dto/invite-member.dto';
 import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
 import { AcceptInvitationDto } from './dto/accept-invitation.dto';
+import { OrgDetailDto } from './dto/org-detail-response.dto';
 import { ErrorResponseDto } from '../common/dto/error-response.dto';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { CurrentOrg } from '../common/decorators/current-org.decorator';
@@ -172,6 +173,30 @@ export class OrgsController {
       user.email,
       dto.token,
     );
+  }
+
+  @Get(':orgId')
+  @ApiParam({
+    name: 'orgId',
+    description: 'Verified against the caller’s memberships.',
+  })
+  @ApiOperation({
+    summary: 'Read one organization, with its counts',
+    description:
+      'Any member. `GET /orgs` already returns names and roles, so this exists for the counts — chiefly `documentCount`, which a client cannot derive: the document list is keyset-paginated, so it holds one page and no total.\n\n`documentLimit` ships with it so a client can warn before a create hits the `402` rather than after.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The organization.',
+    type: OrgDetailDto,
+  })
+  @ApiResponse({
+    status: 403,
+    description: 'Caller is not a member of this organization.',
+    type: ErrorResponseDto,
+  })
+  getOrg(@CurrentOrg() org: { orgId: string }) {
+    return this.orgsService.getOrg(org.orgId);
   }
 
   @Patch(':orgId')

@@ -73,6 +73,7 @@ model User {
   updatedAt    DateTime      @updatedAt
   memberships     Membership[]
   documents       Document[]   @relation("DocumentCreatedBy")
+  editedDocuments Document[]   @relation("DocumentUpdatedBy")
   chatSessions    ChatSession[]
   sentInvitations Invitation[]
   refreshTokens   RefreshToken[]
@@ -148,6 +149,17 @@ model Document {
   title       String
   content     String
   createdById String
+  /// Who last saved an edit — **null until the document is first updated**.
+  ///
+  /// Deliberately not backfilled to `createdById` at creation. A never-edited
+  /// document has no editor, and seeding this with the author would make "last
+  /// edited by" a synonym for "created by" instead of a fact a reader can act on;
+  /// null is the honest answer and lets a client render one line or two.
+  ///
+  /// `ON DELETE SET NULL` rather than the RESTRICT used for `createdById`:
+  /// authorship is provenance and must not be erasable, but "who last touched it"
+  /// is not worth blocking a user deletion over.
+  updatedById String?
   /// Bumped on every successful update. An update supplies the version it read and
   /// the write is a compare-and-swap on it, so two people editing the same document
   /// from the same starting point produce one success and one 409 rather than a
@@ -168,12 +180,17 @@ model Document {
 
   org       Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
   createdBy User         @relation("DocumentCreatedBy", fields: [createdById], references: [id])
+  updatedBy User?        @relation("DocumentUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
   chunks    Chunk[]
 
   /// Ordered to serve the list endpoint's keyset pagination directly: filter on
   /// orgId, then walk (createdAt, id) descending. A plain @@index([orgId]) would
   /// leave the sort to be done in memory over the whole tenant.
   @@index([orgId, createdAt, id])
+  /// The same walk for `?sort=updated`. Keyset needs the ordering columns in the
+  /// index or every page re-sorts the tenant; two sort orders therefore need two
+  /// indexes, which is the storage cost of offering the choice.
+  @@index([orgId, updatedAt, id])
   /// Redundant against the primary key on its own — it exists purely so `chunks` can
   /// point a composite foreign key at (id, orgId), which is what makes a chunk unable
   /// to claim an organization its document doesn't belong to.

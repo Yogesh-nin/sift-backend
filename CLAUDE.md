@@ -233,6 +233,35 @@ _(Update this section as milestones complete — this is the single source of tr
   - 160 unit + 100 e2e green (from 112/69). New: `document-permissions.spec.ts`, `document-cursor.spec.ts`, `content-hash.spec.ts` (pinned SHA-256 vectors, not read back from the implementation), `documents.service.spec.ts`, and `test/e2e/documents.e2e-spec.ts` — separate spec file for the usual throttler-budget reason; its pagination test walks every page asserting no duplicates and no omissions. Two new paths added to the `hardening.e2e-spec.ts` route list.
   - Smoke-tested against the real `main.ts` bootstrap on a spare port (the e2e harness doesn't exercise it): create, 409 on stale version, 400 naming `content`, 150kB CJK document accepted, Swagger paths present.
   - Decisions D-48 through D-53 added; Deferred table gained rows for `updatedAt` sorting, markdown sanitization, document history, and keyword filtering, and closed the pagination row **for documents only** — org/member/invitation lists are still unbounded.
+- [x] M2.1 — Document API changes driven by building the frontend against M2 (2026-08-12)
+  - Every change here came from writing a real client, which is the point: each one is something the
+    API technically allowed a client to do and no client could do *well*.
+  - **`?q=` title search** on the list. A keyset-paginated client holds one page, so it cannot filter
+    client-side at all — without this, a few hundred documents is a list you can only walk. Titles
+    only; searching *content* is M4's vector search, deliberately not a wider `LIKE`.
+  - **`?sort=created|updated`** (D-54), defaulting to `created`. This partially supersedes D-50, which
+    ruled `updatedAt` out. **The sort is encoded inside the cursor** and `decodeCursor` takes the
+    expected sort as a required argument, because a cursor replayed under the other ordering doesn't
+    error — it returns plausible, wrong rows. Second index added to match.
+  - **`updatedById` / `updatedBy`** (D-57), null until the first edit and deliberately not seeded from
+    the author — seeding it destroys the distinction between "never edited" and "edited by its author".
+    Set on title-only edits too. Note it is a *second* `User` relation, i.e. a second chance to
+    serialize a password hash; it goes through the same explicit `select` and has its own e2e assertion.
+  - **`details` on the error envelope** (D-55) — one opt-in, allowlisted key, not a passthrough of the
+    exception payload. First use is the `409`, which now carries `{ currentVersion, updatedAt }` so a
+    client with unsaved work can say what changed without another round trip.
+  - **Per-org document quota** (D-56), `MAX_DOCUMENTS_PER_ORG = 1000`, answered **402 — not 403**.
+    403 on an org-scoped route already means "not a member" and clients redirect on it, so a quota
+    answered with 403 ejects a legitimate member and blames membership. Non-transactional by choice.
+  - **`GET /orgs/:orgId`** → `{ …org, memberCount, documentCount, documentLimit }`. Exists for the
+    counts: `documentCount` is not derivable by a keyset-paginated client, and `documentLimit` lets a
+    client warn *before* the 402 instead of after.
+  - Migration `20260812140000_add_document_editor_and_updated_sort`, hand-written + `migrate deploy`
+    for the usual HNSW reason. Verified after applying: HNSW index intact, both keyset indexes present,
+    column and FK correct.
+  - 180 unit + 112 e2e green (from 160/100). `lint`, `build` clean. `hardening.e2e-spec.ts`'s error-shape
+    assertion updated to include `details` and to assert it is *not* required — that test is the guard
+    that keeps the envelope from growing by accident.
 - [ ] M3 — Embedding pipeline
 - [ ] M4 — Semantic search
 - [ ] M5 — AI chat copilot (RAG)

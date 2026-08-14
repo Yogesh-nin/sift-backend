@@ -54,6 +54,14 @@ export class DocumentSummaryDto {
 
   @ApiProperty({ type: DocumentAuthorDto })
   createdBy: DocumentAuthorDto;
+
+  @ApiProperty({
+    type: DocumentAuthorDto,
+    nullable: true,
+    description:
+      'Who last saved an edit, or `null` if the document has never been edited since it was created. Not seeded from `createdBy`: a client showing "last edited by" wants a second fact, not the first one repeated.',
+  })
+  updatedBy: DocumentAuthorDto | null;
 }
 
 export class DocumentDto extends DocumentSummaryDto {

@@ -86,6 +86,12 @@ export class DocumentsController {
     description: 'Title or content failed validation (see the field limits).',
     type: ErrorResponseDto,
   })
+  @ApiResponse({
+    status: 402,
+    description:
+      'The organization is at its document limit. `details.limit` carries the ceiling.\n\n**Deliberately not 403.** On an org-scoped route 403 means "you are not a member here", which clients act on by sending the user back to the organization picker — answering a quota with it would eject a legitimate member and misattribute the cause.',
+    type: ErrorResponseDto,
+  })
   create(
     @CurrentOrg() org: OrgContext,
     @CurrentUser() user: AuthenticatedUser,
@@ -98,7 +104,7 @@ export class DocumentsController {
   @ApiOperation({
     summary: 'List documents, newest first',
     description:
-      'Cursor-paginated over creation time. **`content` is omitted** — fetch a document by id to read it.\n\nFollow `nextCursor` to walk pages; a `null` cursor means the end. Because the cursor is anchored to a row rather than an offset, documents created while you paginate will not shift rows between pages.',
+      'Cursor-paginated. **`content` is omitted** — fetch a document by id to read it.\n\nFollow `nextCursor` to walk pages; a `null` cursor means the end. A page arriving full is *not* a signal that more exist.\n\nOptionally filtered by `q` (title substring) and ordered by `sort`. A cursor is bound to the `sort` it was issued under — changing `sort` mid-walk is a `400`, because reinterpreting a position under a different ordering silently skips and repeats rows.',
   })
   @ApiResponse({
     status: 200,
@@ -107,7 +113,8 @@ export class DocumentsController {
   })
   @ApiResponse({
     status: 400,
-    description: 'Malformed cursor, or a limit outside the allowed range.',
+    description:
+      'Malformed cursor, a cursor from a different sort order, a limit outside the allowed range, or an over-long `q`.',
     type: ErrorResponseDto,
   })
   list(@CurrentOrg() org: OrgContext, @Query() query: ListDocumentsQueryDto) {
@@ -166,7 +173,7 @@ export class DocumentsController {
   @ApiResponse({
     status: 409,
     description:
-      'The document changed since the supplied `version` — reload and reapply.',
+      'The document changed since the supplied `version` — reload and reapply.\n\n`details` carries `currentVersion` and `updatedAt`, so a client can tell the user what it is now, and retry against it, without another round trip. Retrying should be a deliberate act by the person editing: re-sending automatically with the fresh version reintroduces exactly the lost update this check exists to prevent.',
     type: ErrorResponseDto,
   })
   update(
