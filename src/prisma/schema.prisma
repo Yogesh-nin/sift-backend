@@ -175,6 +175,19 @@ model Document {
   /// (see CLAUDE.md; re-embedding on edit is non-negotiable).
   embeddedContentHash String?
   embeddingStatus     EmbeddingStatus @default(PENDING)
+  /// **Both timestamps are owned by a database trigger, not by Prisma.**
+  ///
+  /// Prisma sends values for these on every write, and `documents_set_timestamps_trg`
+  /// overwrites them with `clock_timestamp()` — so the list endpoint's ordering keys
+  /// come from the one clock every replica shares, rather than from whichever Node
+  /// process happened to serve the request. The `@default(now())` and `@updatedAt`
+  /// below are therefore inert; they are kept so the Prisma types still mark these
+  /// as generated rather than required at the call site.
+  ///
+  /// The trigger also makes `createdAt` immutable on update. Prisma cannot see
+  /// triggers at all, so it will neither drop nor recreate this — like the HNSW
+  /// index, it is maintained by hand in migrations. See migration
+  /// 20260814100000_document_timestamps_from_database_clock.
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 

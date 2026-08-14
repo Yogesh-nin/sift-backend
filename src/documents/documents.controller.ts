@@ -16,6 +16,11 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
+import {
+  DOCUMENT_CREATE_RATE_LIMIT,
+  DOCUMENT_UPDATE_RATE_LIMIT,
+} from './documents.constants';
 import { DocumentsService } from './documents.service';
 import { CreateDocumentDto } from './dto/create-document.dto';
 import { UpdateDocumentDto } from './dto/update-document.dto';
@@ -71,6 +76,7 @@ export class DocumentsController {
   constructor(private readonly documentsService: DocumentsService) {}
 
   @Post()
+  @Throttle({ default: DOCUMENT_CREATE_RATE_LIMIT })
   @ApiOperation({
     summary: 'Create a document',
     description:
@@ -90,6 +96,11 @@ export class DocumentsController {
     status: 402,
     description:
       'The organization is at its document limit. `details.limit` carries the ceiling.\n\n**Deliberately not 403.** On an org-scoped route 403 means "you are not a member here", which clients act on by sending the user back to the organization picker — answering a quota with it would eject a legitimate member and misattribute the cause.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 429,
+    description: `More than ${DOCUMENT_CREATE_RATE_LIMIT.limit} documents created in a minute.`,
     type: ErrorResponseDto,
   })
   create(
@@ -143,6 +154,7 @@ export class DocumentsController {
   }
 
   @Patch(':documentId')
+  @Throttle({ default: DOCUMENT_UPDATE_RATE_LIMIT })
   @ApiParam({ name: 'documentId' })
   @ApiOperation({
     summary: 'Update a document',
@@ -174,6 +186,11 @@ export class DocumentsController {
     status: 409,
     description:
       'The document changed since the supplied `version` — reload and reapply.\n\n`details` carries `currentVersion` and `updatedAt`, so a client can tell the user what it is now, and retry against it, without another round trip. Retrying should be a deliberate act by the person editing: re-sending automatically with the fresh version reintroduces exactly the lost update this check exists to prevent.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 429,
+    description: `More than ${DOCUMENT_UPDATE_RATE_LIMIT.limit} edits in a minute. Saving while writing is well inside this; an autosave loop is not — debounce it client-side.`,
     type: ErrorResponseDto,
   })
   update(

@@ -262,7 +262,17 @@ _(Update this section as milestones complete — this is the single source of tr
   - 180 unit + 112 e2e green (from 160/100). `lint`, `build` clean. `hardening.e2e-spec.ts`'s error-shape
     assertion updated to include `details` and to assert it is *not* required — that test is the guard
     that keeps the envelope from growing by accident.
-- [ ] M3 — Embedding pipeline
+- [x] M2.2 — Audit remediation (2026-08-14)
+  - Full audit of M2/M2.1: https://claude.ai/code/artifact/f0ba174b-889e-46f5-b031-7035e2ec1301 — 8 findings, **no tenant-isolation defect**. Five fixed here; three deliberately left (see below).
+  - **M-1 → D-58: `?q=` escapes LIKE metacharacters.** Prisma's `contains` doesn't escape `%`/`_`, so `q=%` returned the org's whole document list and a search for `100% uptime` or `snake_case` matched the wrong rows. `escapeLikeTerm` in `src/documents/like-pattern.ts`. **Not an injection fix** — the term was always a bound parameter. A wildcard-heavy pattern was measured as a possible DoS and came out at **1.5×**, so it's classified as a correctness bug, not a security one.
+  - **M-2 → write-rate ceilings.** `MAX_DOCUMENTS_PER_ORG` caps how many documents exist, so it caps *initial* embedding spend — it says nothing about edits, and every content change re-enqueues. `@Throttle` on POST (20/min) and PATCH (40/min), constants in `documents.constants.ts`. **That's the weaker of two layers**: the one that actually bounds cost is M3 keying its queue job on `documentId` so a re-queue *replaces* the pending job. Do that when M3 lands.
+  - **M-3 → D-59: timestamps now come from the database clock.** Prisma was sending `createdAt`/`updatedAt` as bound parameters from Node (verified by capturing the emitted SQL), so `@default(now())` never fired and the keyset ordering key came from whichever replica served the write — a silent row-skipping bug the moment there are two. Trigger `documents_set_timestamps_trg` (migration `20260814100000_...`) uses `clock_timestamp()` and makes `createdAt` immutable. **Prisma cannot see triggers** — same hand-maintained category as the HNSW index.
+  - **M-4 → D-60: response compression**, with `/api/v1/auth/*` excluded because those responses carry tokens and BREACH needs compression + secret + reflected input. `src/common/compression.ts`, wired into `main.ts` *and* `test-app.ts` like the other bootstrap helpers.
+  - **L-2**: `remove()` now inspects `deleteMany`'s count and 404s, instead of reporting 204 for a row it didn't delete — consistent with `update`, which already distinguishes that case.
+  - **Deliberately not fixed**: **H-1** markdown sanitization (frontend repo — highest-severity open item, needs sanitize-at-render + CSP), **M-5** pool sizing/`statement_timeout` (needs a deployment to size against; M7), **L-1** `relationJoins` (preview feature; 3 round trips is latency, not a scaling wall — and it is *not* N+1). All three are in the Deferred table.
+  - **E2E budget changed**: document writes now have per-route ceilings, so `documents.e2e-spec.ts` has a tighter budget than the global 100/min — POST 12/20 and PATCH 12/40. Count before adding cases or you get a 429 that reads like a broken assertion.
+  - 186 unit + 121 e2e green (from 180/112); build and lint clean. Decisions D-58, D-59, D-60 added; "Mistakes made and caught" gained the app-clock ordering bug and the two audit hypotheses that measurement killed.
+- [ ] M3 — Embedding pipeline _(start here: job coalescing per `documentId` is a carried-over requirement from M-2)_
 - [ ] M4 — Semantic search
 - [ ] M5 — AI chat copilot (RAG)
 - [ ] M6 — Testing pass

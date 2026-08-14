@@ -7,6 +7,7 @@ import { AppModule } from './app.module';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { setupTrustProxy } from './common/trust-proxy';
 import { setupBodyLimits } from './common/body-limits';
+import { setupCompression } from './common/compression';
 
 /**
  * Mounts OpenAPI docs at /docs (JSON at /docs-json).
@@ -86,6 +87,10 @@ async function bootstrap() {
 
   // Replaces Express's unchosen 100kb default, which silently capped document size.
   setupBodyLimits(app);
+
+  // Before helmet and the routes: compression wraps res.write, so it has to be
+  // installed ahead of whatever produces the body.
+  setupCompression(app);
 
   // Security headers, and drop the X-Powered-By framework fingerprint.
   app.use(helmet());

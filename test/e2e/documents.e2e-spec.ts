@@ -30,10 +30,16 @@ interface ListedDocument {
  * app instance, so a suite sharing a file with another can silently exhaust its
  * budget and fail with 429s that look like real bugs.
  *
- * Request budget for this file — global 100/min, signup 10/min:
- *   signup : 3 (alice, bob-via-invite, mallory)   -> 7 spare
- *   login  : 0
- *   other  : ~65, under the global 100 but no longer by much — count before adding
+ * Request budget for this file — global 100/min, signup 10/min, and since the
+ * audit's M-2 fix, document writes have their own per-route ceilings:
+ *   signup            : 3 (alice, bob-via-invite, mallory)   -> 7 spare
+ *   login             : 0
+ *   POST   /documents : 12 of 20  -> 8 spare
+ *   PATCH  /documents : 12 of 40  -> 28 spare
+ *   all requests      : ~70 of the global 100 — count before adding
+ *
+ * Those two ceilings are the tight ones now. A suite that quietly drifts over
+ * them fails with a 429 that reads like a broken assertion rather than a budget.
  *
  * Bob signs up *with an invitation token*, which both puts him in Alice's org as
  * a MEMBER and verifies his address (holding a token mailed to it is proof), so
@@ -545,6 +551,66 @@ describe('Documents (e2e)', () => {
         .set(auth(aliceToken))
         .expect(400);
     });
+
+    /**
+     * Audit finding M-1. Prisma's `contains` interpolates the term into a LIKE
+     * pattern without escaping it, so `%` and `_` were live wildcards: searching
+     * for either returned the organization's whole document list, and an honest
+     * search for `100%` or `snake_case` matched rows containing neither.
+     */
+    describe('LIKE metacharacters are literal (M-1)', () => {
+      beforeAll(async () => {
+        await request(server)
+          .post(`/api/v1/orgs/${orgA}/documents`)
+          .set(auth(aliceToken))
+          .send({ title: '100% uptime and snake_case', content: 'x' })
+          .expect(201);
+      });
+
+      it('does not treat % as "match everything"', async () => {
+        const res = await request(server)
+          .get(`/api/v1/orgs/${orgA}/documents`)
+          .query({ q: '%' })
+          .set(auth(aliceToken))
+          .expect(200);
+
+        const titles = (res.body.data as ListedDocument[]).map((d) => d.title);
+        expect(titles).toEqual(['100% uptime and snake_case']);
+      });
+
+      it('does not treat _ as "match any character"', async () => {
+        const res = await request(server)
+          .get(`/api/v1/orgs/${orgA}/documents`)
+          .query({ q: '_' })
+          .set(auth(aliceToken))
+          .expect(200);
+
+        const titles = (res.body.data as ListedDocument[]).map((d) => d.title);
+        expect(titles).toEqual(['100% uptime and snake_case']);
+      });
+
+      it('finds a title by a term that contains a metacharacter', async () => {
+        const res = await request(server)
+          .get(`/api/v1/orgs/${orgA}/documents`)
+          .query({ q: '100% uptime' })
+          .set(auth(aliceToken))
+          .expect(200);
+
+        expect(res.body.data).toHaveLength(1);
+      });
+
+      it('matches nothing for a pattern that is only wildcards', async () => {
+        // Unescaped this was `%%\_%%` — every row. Escaped it is a search for the
+        // literal three characters, which no title contains.
+        const res = await request(server)
+          .get(`/api/v1/orgs/${orgA}/documents`)
+          .query({ q: '%_%' })
+          .set(auth(aliceToken))
+          .expect(200);
+
+        expect(res.body.data).toHaveLength(0);
+      });
+    });
   });
 
   describe('sort order', () => {
@@ -713,6 +779,112 @@ describe('Documents (e2e)', () => {
         .get(`/api/v1/orgs/${orgA}/documents/${created.body.id}`)
         .set(auth(aliceToken))
         .expect(404);
+    });
+
+    it('404s a second delete rather than reporting success (L-2)', async () => {
+      // Audit finding L-2: `deleteMany`'s count was not inspected, so a delete
+      // that removed nothing still answered 204. That is the same "zero rows
+      // written" case `update` goes to real trouble to distinguish, and it should
+      // not be reported differently here.
+      const created = await request(server)
+        .post(`/api/v1/orgs/${orgA}/documents`)
+        .set(auth(aliceToken))
+        .send({ title: 'Deleted twice', content: 'x' })
+        .expect(201);
+
+      await request(server)
+        .delete(`/api/v1/orgs/${orgA}/documents/${created.body.id}`)
+        .set(auth(aliceToken))
+        .expect(204);
+
+      await request(server)
+        .delete(`/api/v1/orgs/${orgA}/documents/${created.body.id}`)
+        .set(auth(aliceToken))
+        .expect(404);
+    });
+  });
+
+  /**
+   * Audit finding M-3. Both ordering columns used to be bound parameters sent by
+   * the Node process, so the keyset walk was ordered by whichever replica served
+   * the write. A database trigger now owns them.
+   *
+   * The API cannot show which clock produced a value, so what is asserted here is
+   * the behaviour the trigger guarantees and the application never did: a client
+   * cannot dictate these, and `createdAt` cannot move.
+   */
+  describe('timestamps are the database’s (M-3)', () => {
+    it('keeps createdAt fixed across an edit, and advances updatedAt', async () => {
+      const created = await request(server)
+        .post(`/api/v1/orgs/${orgA}/documents`)
+        .set(auth(aliceToken))
+        .send({ title: 'Timestamped', content: 'first' })
+        .expect(201);
+
+      const edited = await request(server)
+        .patch(`/api/v1/orgs/${orgA}/documents/${created.body.id}`)
+        .set(auth(aliceToken))
+        .send({ version: created.body.version, content: 'second' })
+        .expect(200);
+
+      const before = created.body as ListedDocument;
+      const after = edited.body as ListedDocument;
+
+      expect(after.createdAt).toBe(before.createdAt);
+      expect(new Date(after.updatedAt).getTime()).toBeGreaterThan(
+        new Date(before.createdAt).getTime(),
+      );
+    });
+
+    it('ignores timestamps supplied by the client', async () => {
+      // `forbidNonWhitelisted` already rejects these at the DTO, which is the
+      // first line of defence; the trigger is the second, and this asserts the
+      // pair rather than either alone.
+      await request(server)
+        .post(`/api/v1/orgs/${orgA}/documents`)
+        .set(auth(aliceToken))
+        .send({
+          title: 'Backdated',
+          content: 'x',
+          createdAt: '2001-01-01T00:00:00.000Z',
+        })
+        .expect(400);
+    });
+  });
+
+  /**
+   * Audit finding M-4. Responses were sent uncompressed; document bodies are up
+   * to 100,000 characters of highly compressible markdown.
+   */
+  describe('compression (M-4)', () => {
+    it('compresses a large document response', async () => {
+      const created = await request(server)
+        .post(`/api/v1/orgs/${orgA}/documents`)
+        .set(auth(aliceToken))
+        .send({ title: 'Compressible', content: 'lorem ipsum '.repeat(2000) })
+        .expect(201);
+
+      const res = await request(server)
+        .get(`/api/v1/orgs/${orgA}/documents/${created.body.id}`)
+        .set(auth(aliceToken))
+        .set('Accept-Encoding', 'gzip')
+        .expect(200);
+
+      expect(res.headers['content-encoding']).toBe('gzip');
+      // supertest transparently decodes, so the body is still readable.
+      expect(res.body.title).toBe('Compressible');
+    });
+
+    it('does not compress responses carrying tokens', async () => {
+      // BREACH needs a compressed response that holds a secret *and* reflects
+      // attacker-influenced input. Auth responses hold the secret, so they are
+      // excluded rather than relied upon never to gain the third property.
+      const res = await request(server)
+        .post('/api/v1/auth/refresh')
+        .set('Accept-Encoding', 'gzip')
+        .send({ refreshToken: 'definitely-not-a-valid-token' });
+
+      expect(res.headers['content-encoding']).toBeUndefined();
     });
   });
 });

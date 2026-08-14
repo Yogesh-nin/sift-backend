@@ -20,6 +20,7 @@ import {
   type DocumentSort,
 } from './document-cursor';
 import { hashContent } from './content-hash';
+import { escapeLikeTerm } from './like-pattern';
 import {
   DEFAULT_PAGE_SIZE,
   MAX_DOCUMENTS_PER_ORG,
@@ -154,8 +155,13 @@ export class DocumentsService {
     const rows = await this.prisma.document.findMany({
       where: {
         orgId,
+        // Escaped, because `contains` interpolates the term into a LIKE pattern
+        // without escaping it — `q=%` otherwise matched every document in the
+        // org, and a literal `%` or `_` in a real search matched the wrong rows.
         ...(query.q
-          ? { title: { contains: query.q, mode: 'insensitive' } }
+          ? {
+              title: { contains: escapeLikeTerm(query.q), mode: 'insensitive' },
+            }
           : {}),
         ...(cursor ? keysetPredicate(cursor) : {}),
       },
@@ -302,7 +308,18 @@ export class DocumentsService {
     // needs `deletedAt: null` *in addition to* `orgId` — doubling the number of
     // filters that can be forgotten, against the one rule this project won't
     // compromise on. Chunks go with it via ON DELETE CASCADE.
-    await this.prisma.document.deleteMany({ where: { id: documentId, orgId } });
+    const result = await this.prisma.document.deleteMany({
+      where: { id: documentId, orgId },
+    });
+
+    // Zero rows means someone else deleted it between the read above and here.
+    // Reported as 404 rather than silently returning 204, for consistency with
+    // `update`, which goes to real trouble to distinguish a vanished row from a
+    // version conflict. A delete that reports success without deleting anything
+    // is the kind of small lie that costs an afternoon later.
+    if (result.count === 0) {
+      throw new NotFoundException('Document not found');
+    }
   }
 
   /**

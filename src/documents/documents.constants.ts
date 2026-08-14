@@ -48,3 +48,28 @@ export const MAX_SEARCH_LENGTH = MAX_TITLE_LENGTH;
  * 402 cannot be confused with anything else here.
  */
 export const MAX_DOCUMENTS_PER_ORG = 1_000;
+
+/**
+ * Write-rate ceilings, per minute, on top of the global 100/min.
+ *
+ * **What the quota above does not cover.** `MAX_DOCUMENTS_PER_ORG` caps how many
+ * documents exist, so it caps the *initial* embedding spend. It says nothing
+ * about edits — and every content change resets `embeddingStatus` to `PENDING`,
+ * which is a fresh Gemini call once M3 has a worker. Without a write limit, one
+ * member alternating two bodies on a single document could enqueue embedding work
+ * at the global rate, indefinitely, against a quota that never rises. The
+ * ceiling on documents is not a ceiling on cost.
+ *
+ * These are the second of two layers, and the weaker one: the throttler is keyed
+ * per IP and its counters are per process, so N replicas mean N× the limit. The
+ * layer that actually bounds the spend is M3 keying its queue job on
+ * `documentId`, so re-queuing a document *replaces* its pending job rather than
+ * adding another. Rate limiting makes abuse slow; job coalescing makes ordinary
+ * rapid editing cheap.
+ *
+ * Sized to be invisible to a person and awkward for a script. Updates get the
+ * looser limit because saving repeatedly while writing is normal behaviour;
+ * creating twenty documents in a minute is not.
+ */
+export const DOCUMENT_CREATE_RATE_LIMIT = { limit: 20, ttl: 60_000 };
+export const DOCUMENT_UPDATE_RATE_LIMIT = { limit: 40, ttl: 60_000 };
