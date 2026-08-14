@@ -175,6 +175,16 @@ model Document {
   /// (see CLAUDE.md; re-embedding on edit is non-negotiable).
   embeddedContentHash String?
   embeddingStatus     EmbeddingStatus @default(PENDING)
+  /// When the current embedding attempt started — scheduler bookkeeping, never
+  /// shown to a user.
+  ///
+  /// Exists because the reconciler has to recognise a document abandoned by a
+  /// worker that died mid-run, and `updatedAt` cannot answer that: it deliberately
+  /// no longer moves for background writes (see the migration
+  /// 20260814160000_embedding_state_does_not_touch_updated_at). Reusing a
+  /// user-facing timestamp for scheduling is what produced that bug, so this is a
+  /// separate column rather than a second meaning layered onto an existing one.
+  embeddingStartedAt  DateTime?
   /// **Both timestamps are owned by a database trigger, not by Prisma.**
   ///
   /// Prisma sends values for these on every write, and `documents_set_timestamps_trg`
@@ -188,6 +198,13 @@ model Document {
   /// triggers at all, so it will neither drop nor recreate this — like the HNSW
   /// index, it is maintained by hand in migrations. See migration
   /// 20260814100000_document_timestamps_from_database_clock.
+  ///
+  /// **`updatedAt` moves only when `version` does**, i.e. only for a user-initiated
+  /// write. The embedding worker updates this row several times per job and none of
+  /// those are edits; without that condition, background work reordered
+  /// `?sort=updated` and made the API report "edited by <person>, just now" for a
+  /// document nobody had touched. See migration
+  /// 20260814160000_embedding_state_does_not_touch_updated_at.
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
@@ -227,15 +244,30 @@ model Chunk {
   id         String                 @id @default(cuid())
   orgId      String
   documentId String
+  /// Zero-based position within the parent document, as produced by the chunker.
+  ///
+  /// Not derivable from `createdAt`: a document's chunks are written in one batch
+  /// and share a clock tick, so ordering by time is arbitrary. Ordering matters
+  /// because adjacent chunks overlap at their seams and read as continuous prose —
+  /// handing M5's RAG prompt a scrambled document degrades answers silently.
+  ///
+  /// `@@unique([documentId, chunkIndex])` is what makes a partially-completed
+  /// replacement a constraint violation rather than a duplicated position.
+  chunkIndex Int
   content    String
-  // Gemini text-embedding-004 produces 768-dim vectors.
-  // Prisma has no native vector scalar; raw SQL adds the ivfflat/hnsw index post-migration.
+  // `gemini-embedding-001` at outputDimensionality 768 — the model's default is
+  // 3072, which pgvector cannot build an HNSW index over (the `vector` type's index
+  // limit is 2000 dimensions). Truncated output arrives unnormalised (measured norm
+  // ~0.586) and is renormalised before storage; see docs/decisions.md.
+  //
+  // Prisma has no native vector scalar; raw SQL adds the hnsw index post-migration.
   embedding  Unsupported("vector(768)")?
   tokenCount Int
   createdAt  DateTime               @default(now())
 
   document Document @relation(fields: [documentId, orgId], references: [id, orgId], onDelete: Cascade)
 
+  @@unique([documentId, chunkIndex])
   @@index([documentId])
   @@index([orgId])
   @@map("chunks")

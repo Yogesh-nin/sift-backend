@@ -88,7 +88,9 @@ role.
 ```
 DATABASE_URL=
 REDIS_URL=
-GEMINI_API_KEY=
+GEMINI_API_KEY=            # required unless EMBEDDING_PROVIDER=fake
+EMBEDDING_PROVIDER=        # optional, gemini (default) | fake — explicit, never inferred from a missing key
+EMBEDDING_WORKER_ENABLED=  # optional, default true; false = producer only (splits API and worker deployments)
 JWT_SECRET=
 ACCESS_TOKEN_TTL_SECONDS=   # optional, default 900 (15 min)
 REFRESH_TOKEN_TTL_DAYS=     # optional, default 30
@@ -272,8 +274,24 @@ _(Update this section as milestones complete — this is the single source of tr
   - **Deliberately not fixed**: **H-1** markdown sanitization (frontend repo — highest-severity open item, needs sanitize-at-render + CSP), **M-5** pool sizing/`statement_timeout` (needs a deployment to size against; M7), **L-1** `relationJoins` (preview feature; 3 round trips is latency, not a scaling wall — and it is *not* N+1). All three are in the Deferred table.
   - **E2E budget changed**: document writes now have per-route ceilings, so `documents.e2e-spec.ts` has a tighter budget than the global 100/min — POST 12/20 and PATCH 12/40. Count before adding cases or you get a 429 that reads like a broken assertion.
   - 186 unit + 121 e2e green (from 180/112); build and lint clean. Decisions D-58, D-59, D-60 added; "Mistakes made and caught" gained the app-clock ordering bug and the two audit hypotheses that measurement killed.
-- [ ] M3 — Embedding pipeline _(start here: job coalescing per `documentId` is a carried-over requirement from M-2)_
-- [ ] M4 — Semantic search
+- [x] M3 — Embedding pipeline (2026-08-14)
+  - **Verified end to end against real Postgres, Redis and Gemini** — nothing mocked: create a document over HTTP → `PENDING` → `READY` in ~1–2s, 4 chunks stored, all `dims=768` and `norm=1.000000` read back *from the database*, and a tenant-scoped ANN query ranking the right chunk first (0.7176 vs 0.5409). Chunks cascade to zero when the org is deleted.
+  - **Model** (D-61): `gemini-embedding-001` at `outputDimensionality: 768`, renormalised before storage. 768 is forced, not preferred — **pgvector's HNSW index caps at 2000 dimensions** for `vector`, so the model's 3072 default would make every search a sequential scan. `gemini-embedding-2-preview` rejected: it aggregates multiple inputs into one vector and moves task types into prompt text. `RETRIEVAL_DOCUMENT` for chunks, `RETRIEVAL_QUERY` for queries — the constant M4 must read.
+  - **Measured similarity floor, and it constrains M4/M5**: unrelated text scores **~0.54**. There is no absolute cosine threshold meaning "relevant" — only ranking. Do not ship a `similarity > 0.5` cutoff, and do not use one for M5's "I don't know".
+  - **Provider seam** (D-62): `EmbeddingProvider` abstract class, Gemini + `FakeEmbeddingProvider` (SHA-256 derived, deterministic, unit-length, **not semantic**). Selected by `EMBEDDING_PROVIDER`, never inferred from a missing key — a silent fallback to fake vectors looks completely healthy and is entirely wrong.
+  - **Chunking** (D-63): `chunkMarkdown` is a pure function — heading-aware, ~500 token target, ~60 overlap, code fences kept whole unless oversized, **heading path prefixed into the embedded text** (`Handbook › Payroll`). Stored `content` *is* the embedded text. `estimateTokens` weights CJK ~1 token/char, not `length/4` — the naive rule is off by 4× for Japanese and would push chunks past the 8,192-token input ceiling. Same units trap as D-53.
+  - **Queue** (D-64): `jobId: documentId` coalesces edits. **`removeOnComplete`/`removeOnFail` must both stay `true`** — a retained job keeps its id, and a kept id silently no-ops every future enqueue for that document. Active jobs still drop a concurrent edit; covered by the worker's post-completion staleness re-check *and* the reconciler.
+  - **Worker** (D-65): embeds outside any transaction, commits behind a CAS on `contentHash`; the claim runs **before** the chunk delete so a superseded job cannot destroy the newer version's chunks. `markFailed` guarded on the hash read *before* the attempt.
+  - **Reconciler** (D-66): repeatable job, once at boot then every 5 min. Releases stranded `PROCESSING`, re-queues `PENDING` in bounded batches, prunes **expired** refresh tokens only (revoked-unexpired rows are D-37's reuse detector). Never retries `FAILED`. Note BullMQ's `every` schedulers do **not** fire immediately — `immediately` is cron-only, hence the explicit boot pass.
+  - **Two real bugs found and fixed**, both pre-existing: (1) D-67 — background embedding writes were bumping `documents.updatedAt`, reordering `?sort=updated` and making the API report *"edited by <person>, just now"* for untouched documents; the trigger now keys off `version`. (2) D-68 — **`clock_timestamp()` in the trigger stored local time into a column Prisma reads as UTC, so every document timestamp the API returned was 5.5 hours in the future**, shipped since M2.2 and invisible because the offset was constant across all rows so ordering stayed self-consistent. Regression test compares against the wall clock, which is the only assertion shape that can catch it.
+  - **New migrations** (all hand-written + `migrate deploy`): `20260814150000_add_chunk_ordering` (`chunkIndex` + `UNIQUE(documentId, chunkIndex)`), `20260814160000_embedding_state_does_not_touch_updated_at` (+ `embeddingStartedAt`, partial sweep index), `20260814170000_timestamps_are_stored_in_utc` (offset-aware backfill that self-cancels on a UTC server). HNSW index verified intact after each.
+  - **Endpoints** (D-70): `GET /orgs/:orgId/documents/:id/chunks` (any member — it re-presents content they can already read; vectors never returned) and `POST /orgs/:orgId/documents/:id/reembed` (`assertCanMutateDocument`, i.e. author-or-admin like editing, `202`, `409` while PROCESSING via a CAS). The 409 is only safe because the reconciler releases stranded documents.
+  - **New env vars**: `EMBEDDING_PROVIDER` (`gemini`|`fake`), `EMBEDDING_WORKER_ENABLED` (D-69 — producer/consumer split by flag, same image). `GEMINI_API_KEY` is now **required** unless the provider is `fake`.
+  - **E2E harness**: `test-app.ts` overrides `EmbeddingProvider` with the fake and exposes `embedNow()`; the worker is disabled in `test/e2e/utils/env-setup.ts` — a Jest `setupFile`, because setting it inside `createTestApp` is too late (ES imports are hoisted and the module constant is already read). A live worker consuming the same queue made the suite race itself.
+  - `redis-connection.ts` passes BullMQ connection *options* rather than an IORedis instance, because **BullMQ only closes connections it created** — handing it one leaked the socket through shutdown (visible as Jest's "worker process failed to exit gracefully").
+  - 289 unit + 141 e2e green (from 186/121). Build, lint, and a real `main.ts` boot all clean. Decisions D-61 to D-70; two new "Mistakes made and caught" entries.
+- [ ] M3.1 — _(optional)_ audit pass over M3 before M4, in the style of M1.5/M2.2
+- [ ] M4 — Semantic search _(start here: the HNSW post-filtering trap from D-47 — write the small-tenant-in-large-corpus test. Also: reuse `EmbeddingTask.QUERY`, reuse M2's `{ data, nextCursor }` envelope, and do **not** apply an absolute similarity threshold — see the ~0.54 floor above)_
 - [ ] M5 — AI chat copilot (RAG)
 - [ ] M6 — Testing pass
 - [ ] M7 — Dockerize & CI/CD _(also: real mail transport — prerequisite for D-46 passwordless)_

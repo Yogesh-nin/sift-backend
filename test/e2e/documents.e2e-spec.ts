@@ -161,6 +161,48 @@ describe('Documents (e2e)', () => {
       aliceDocId = res.body.id;
     });
 
+    /**
+     * Regression test for a bug that shipped and survived a full test suite.
+     *
+     * D-59 moved these timestamps under a database trigger that called
+     * `clock_timestamp()` directly. That returns a `timestamptz`, and storing it in
+     * a `timestamp without time zone` column converts it to the *server's local*
+     * time — while Prisma reads the column as UTC. Every document timestamp the API
+     * returned was therefore off by the server's UTC offset: measured at exactly
+     * +5.5 hours on a Postgres running Asia/Calcutta.
+     *
+     * Nothing caught it because the error was a constant applied to every row.
+     * Ordering stayed perfectly self-consistent, keyset pagination worked, and
+     * every existing assertion compared rows against each other rather than against
+     * a clock outside the system. **That is the only way to catch this class of
+     * bug**, so this test does exactly that and nothing else.
+     */
+    it('reports timestamps on the real clock, not the server local one', async () => {
+      const before = Date.now();
+      const res = await request(server)
+        .post(`/api/v1/orgs/${orgA}/documents`)
+        .set(auth(aliceToken))
+        .send({ title: 'Clock check', content: 'now' })
+        .expect(201);
+      const after = Date.now();
+
+      const createdAt = new Date(res.body.createdAt as string).getTime();
+      const updatedAt = new Date(res.body.updatedAt as string).getTime();
+
+      // Generous either side for a slow CI box, but far tighter than any real
+      // timezone offset — the smallest of which is 15 minutes.
+      const tolerance = 60_000;
+      expect(createdAt).toBeGreaterThan(before - tolerance);
+      expect(createdAt).toBeLessThan(after + tolerance);
+      expect(updatedAt).toBeGreaterThan(before - tolerance);
+      expect(updatedAt).toBeLessThan(after + tolerance);
+
+      await request(server)
+        .delete(`/api/v1/orgs/${orgA}/documents/${res.body.id}`)
+        .set(auth(aliceToken))
+        .expect(204);
+    });
+
     it('never puts the author password hash on the wire', async () => {
       // D-08 escaped through an unconverted user object once already; an
       // `include: { createdBy: true }` here would do it again.

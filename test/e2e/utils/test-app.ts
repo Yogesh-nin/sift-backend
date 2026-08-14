@@ -11,6 +11,11 @@ import { setupBodyLimits } from '../../../src/common/body-limits';
 import { setupCompression } from '../../../src/common/compression';
 import { MailerService } from '../../../src/common/mailer/mailer.service';
 import { InMemoryMailerService } from './in-memory-mailer';
+import {
+  EmbeddingProvider,
+  FakeEmbeddingProvider,
+} from '../../../src/embeddings/embedding-provider';
+import { EmbeddingsService } from '../../../src/embeddings/embeddings.service';
 
 /**
  * Boots a real Nest app configured exactly as main.ts does, against the real dev DB.
@@ -18,6 +23,9 @@ import { InMemoryMailerService } from './in-memory-mailer';
  * setup than production tests something nobody ships.
  */
 export async function createTestApp(): Promise<INestApplication<App>> {
+  // Producer only — the worker is switched off in `utils/env-setup.ts`, which
+  // runs early enough to beat this file's own hoisted imports. See the comment
+  // there; setting it here does not work and the reason is not obvious.
   const moduleFixture = await Test.createTestingModule({
     imports: [AppModule],
   })
@@ -28,6 +36,18 @@ export async function createTestApp(): Promise<INestApplication<App>> {
     // the link — which is also exactly what a real user does.
     .overrideProvider(MailerService)
     .useClass(InMemoryMailerService)
+    // The second deliberate divergence: embeddings are derived from a hash rather
+    // than fetched from Gemini. Not for speed alone — a suite that calls a remote
+    // model needs an API key to run at all, costs quota per run, and is testing a
+    // model that is free to return slightly different numbers tomorrow. The fake
+    // is deterministic and offline, so what these tests assert is the *pipeline*:
+    // that chunks are written, replaced, scoped to their tenant, and ordered.
+    //
+    // What it deliberately cannot assert is retrieval quality. Its vectors carry
+    // no meaning, so a test claiming a particular document ranks first under this
+    // provider would be asserting a property of SHA-256.
+    .overrideProvider(EmbeddingProvider)
+    .useClass(FakeEmbeddingProvider)
     .compile();
 
   const app = moduleFixture.createNestApplication();
@@ -71,6 +91,28 @@ export async function verifyEmailOf(
     .post('/api/v1/auth/verify-email')
     .send({ token })
     .expect(200);
+}
+
+/**
+ * Run a document's embedding now, synchronously, instead of waiting for the queue.
+ *
+ * The worker really is running in these tests — `EmbeddingsModule` is part of
+ * `AppModule` — so a document created over HTTP does get picked up on its own. But
+ * a test that waits for that is asserting on a race: it has to poll, pick a
+ * timeout, and will fail intermittently on a loaded machine for reasons that have
+ * nothing to do with the code under test.
+ *
+ * So the queue's *delivery* is verified elsewhere (the enqueue calls are asserted
+ * in unit tests, and the end-to-end path including Redis was verified by hand),
+ * while these tests drive the same service the worker drives and assert on what it
+ * writes. The thing being tested is the outcome, and this makes it deterministic.
+ */
+export async function embedNow(
+  app: INestApplication<App>,
+  documentId: string,
+  orgId: string,
+): Promise<void> {
+  await app.get(EmbeddingsService).embedDocument(documentId, orgId);
 }
 
 /** A short, unique-per-run suffix so parallel/repeated test runs never collide on unique columns (email). */

@@ -29,6 +29,10 @@ import {
   DocumentDto,
   PaginatedDocumentsDto,
 } from './dto/document-response.dto';
+import {
+  DocumentChunksDto,
+  ReembedResponseDto,
+} from './dto/chunk-response.dto';
 import { ErrorResponseDto } from '../common/dto/error-response.dto';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { CurrentOrg } from '../common/decorators/current-org.decorator';
@@ -205,6 +209,79 @@ export class DocumentsController {
       org.role,
       documentId,
       dto,
+    );
+  }
+
+  @Get(':documentId/chunks')
+  @ApiParam({ name: 'documentId' })
+  @ApiOperation({
+    summary: 'Inspect how a document was split for embedding',
+    description:
+      'Readable by **any member**, unlike editing — it rearranges content the caller can already fetch in full.\n\nChunks are returned in `chunkIndex` order and include the exact text that was embedded, heading path prefix and all. Consecutive chunks overlap slightly; that is deliberate, so a sentence spanning a boundary survives in one of them.\n\n**The vectors themselves are not returned** — 768 floats per chunk is unusable to a client, and similarity search runs in Postgres next to the index.\n\nIf `stale` is true, these chunks describe an older version of the content and semantic search will still be answering from it until the embedding job catches up.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The document’s chunks, in order.',
+    type: DocumentChunksDto,
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'No document with that id in this organization.',
+    type: ErrorResponseDto,
+  })
+  listChunks(
+    @CurrentOrg() org: OrgContext,
+    @Param('documentId') documentId: string,
+  ) {
+    return this.documentsService.listChunks(org.orgId, documentId);
+  }
+
+  @Post(':documentId/reembed')
+  @HttpCode(202)
+  @Throttle({ default: DOCUMENT_UPDATE_RATE_LIMIT })
+  @ApiParam({ name: 'documentId' })
+  @ApiOperation({
+    summary: 'Queue a document to be embedded again',
+    description:
+      'The author, or any ADMIN/OWNER — the same rule as editing, because re-embedding is a consequence of writing.\n\nExists mainly to recover a `FAILED` document: its job retries are spent and the background reconciler deliberately will not retry it, so without this the only way back would be to edit content you did not want to change.\n\nReturns `202` — the work is queued, not done. Poll the document or its chunks to see it land.',
+  })
+  @ApiResponse({
+    status: 202,
+    description: 'Re-embedding queued.',
+    type: ReembedResponseDto,
+  })
+  @ApiResponse({
+    status: 403,
+    description:
+      'Caller is not a member, or is a MEMBER who did not write this document.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'No document with that id in this organization.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 409,
+    description:
+      'The document is already being embedded. This is not permanent: a worker that dies mid-job has its document released back to `PENDING` by the reconciler, so this cannot wedge a document forever.',
+    type: ErrorResponseDto,
+  })
+  @ApiResponse({
+    status: 429,
+    description: `More than ${DOCUMENT_UPDATE_RATE_LIMIT.limit} write requests in a minute. Shares the edit budget on purpose — both spend embedding quota.`,
+    type: ErrorResponseDto,
+  })
+  reembed(
+    @CurrentOrg() org: OrgContext,
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('documentId') documentId: string,
+  ) {
+    return this.documentsService.requestReembed(
+      org.orgId,
+      user.id,
+      org.role,
+      documentId,
     );
   }
 

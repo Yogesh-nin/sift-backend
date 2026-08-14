@@ -13,6 +13,7 @@ import { EmbeddingStatus, Role } from '../generated/prisma/enums';
 import { hashContent } from './content-hash';
 import { encodeCursor } from './document-cursor';
 import { MAX_DOCUMENTS_PER_ORG } from './documents.constants';
+import { EmbeddingQueueService } from '../embeddings/embedding-queue.service';
 
 const ORG = 'org-a';
 const OTHER_ORG = 'org-b';
@@ -22,6 +23,7 @@ const DOC = 'doc-1';
 
 describe('DocumentsService', () => {
   let service: DocumentsService;
+  let embeddingQueue: { enqueue: jest.Mock };
   let prisma: {
     document: {
       create: jest.Mock;
@@ -31,6 +33,7 @@ describe('DocumentsService', () => {
       updateMany: jest.Mock;
       deleteMany: jest.Mock;
     };
+    chunk: { findMany: jest.Mock };
   };
 
   beforeEach(async () => {
@@ -45,12 +48,15 @@ describe('DocumentsService', () => {
         updateMany: jest.fn(),
         deleteMany: jest.fn(),
       },
+      chunk: { findMany: jest.fn().mockResolvedValue([]) },
     };
+    embeddingQueue = { enqueue: jest.fn().mockResolvedValue(undefined) };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         DocumentsService,
         { provide: PrismaService, useValue: prisma },
+        { provide: EmbeddingQueueService, useValue: embeddingQueue },
       ],
     }).compile();
 
@@ -140,6 +146,8 @@ describe('DocumentsService', () => {
       });
 
       it('counts only this org, not every document in the database', async () => {
+        prisma.document.create.mockResolvedValue({ id: DOC });
+
         await service.create(ORG, AUTHOR, { title: 't', content: 'c' });
 
         expect(prisma.document.count).toHaveBeenCalledWith({
@@ -422,6 +430,304 @@ describe('DocumentsService', () => {
       await expect(service.findOne(OTHER_ORG, DOC)).rejects.toThrow(
         NotFoundException,
       );
+    });
+  });
+
+  /**
+   * What gets queued is what gets paid for. Every content change costs a Gemini
+   * call, so the rule that a title-only edit does not re-embed is a cost control,
+   * not a micro-optimisation — and it is invisible unless asserted, because a
+   * needless re-embed produces a correct result too.
+   */
+  describe('embedding enqueue', () => {
+    const existing = {
+      id: DOC,
+      createdById: AUTHOR,
+      contentHash: hashContent('original'),
+    };
+
+    const succeedingUpdate = () => {
+      prisma.document.findFirst
+        .mockResolvedValueOnce(existing)
+        .mockResolvedValue({ id: DOC });
+      prisma.document.updateMany.mockResolvedValue({ count: 1 });
+    };
+
+    it('queues a newly created document', async () => {
+      prisma.document.create.mockResolvedValue({ id: DOC });
+
+      await service.create(ORG, AUTHOR, { title: 't', content: 'hello' });
+
+      expect(embeddingQueue.enqueue).toHaveBeenCalledWith(DOC, ORG);
+    });
+
+    it('queues an edit that changes the content', async () => {
+      succeedingUpdate();
+
+      await service.update(ORG, AUTHOR, Role.MEMBER, DOC, {
+        version: 1,
+        content: 'genuinely different',
+      });
+
+      expect(embeddingQueue.enqueue).toHaveBeenCalledWith(DOC, ORG);
+    });
+
+    it('does not queue a title-only edit', async () => {
+      succeedingUpdate();
+
+      await service.update(ORG, AUTHOR, Role.MEMBER, DOC, {
+        version: 1,
+        title: 'Renamed',
+      });
+
+      expect(embeddingQueue.enqueue).not.toHaveBeenCalled();
+    });
+
+    it('does not queue a PATCH that resends byte-identical content', async () => {
+      succeedingUpdate();
+
+      await service.update(ORG, AUTHOR, Role.MEMBER, DOC, {
+        version: 1,
+        content: 'original',
+      });
+
+      expect(embeddingQueue.enqueue).not.toHaveBeenCalled();
+    });
+
+    /**
+     * A rejected write must not schedule work. Queueing on a 409 would let a client
+     * retrying a stale version repeatedly buy embedding runs for a document it
+     * never managed to change.
+     */
+    it('does not queue when the version compare-and-swap fails', async () => {
+      prisma.document.findFirst
+        .mockResolvedValueOnce(existing)
+        .mockResolvedValue({ id: DOC, version: 9, updatedAt: new Date() });
+      prisma.document.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(
+        service.update(ORG, AUTHOR, Role.MEMBER, DOC, {
+          version: 1,
+          content: 'new content',
+        }),
+      ).rejects.toThrow(ConflictException);
+
+      expect(embeddingQueue.enqueue).not.toHaveBeenCalled();
+    });
+
+    it('does not queue when the quota rejects the create', async () => {
+      prisma.document.count.mockResolvedValue(MAX_DOCUMENTS_PER_ORG);
+
+      await expect(
+        service.create(ORG, AUTHOR, { title: 't', content: 'c' }),
+      ).rejects.toMatchObject({ status: HttpStatus.PAYMENT_REQUIRED });
+
+      expect(embeddingQueue.enqueue).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('listChunks', () => {
+    it("reports another org's document as not found, and never queries chunks", async () => {
+      prisma.document.findFirst.mockResolvedValue(null);
+
+      await expect(service.listChunks(OTHER_ORG, DOC)).rejects.toThrow(
+        NotFoundException,
+      );
+      // The 404 has to come before the chunk read. Querying chunks by documentId
+      // alone would answer for a document in another tenant.
+      expect(prisma.chunk.findMany).not.toHaveBeenCalled();
+    });
+
+    it('scopes the chunk query by org as well as document', async () => {
+      prisma.document.findFirst.mockResolvedValue({
+        id: DOC,
+        embeddingStatus: EmbeddingStatus.READY,
+        contentHash: 'h',
+        embeddedContentHash: 'h',
+      });
+
+      await service.listChunks(ORG, DOC);
+
+      expect(prisma.chunk.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { documentId: DOC, orgId: ORG },
+          orderBy: { chunkIndex: 'asc' },
+        }),
+      );
+    });
+
+    it('never selects the embedding vector', async () => {
+      prisma.document.findFirst.mockResolvedValue({
+        id: DOC,
+        embeddingStatus: EmbeddingStatus.READY,
+        contentHash: 'h',
+        embeddedContentHash: 'h',
+      });
+
+      await service.listChunks(ORG, DOC);
+
+      const select = prisma.chunk.findMany.mock.calls[0][0].select as Record<
+        string,
+        unknown
+      >;
+      expect(select).not.toHaveProperty('embedding');
+      expect(Object.keys(select).sort()).toEqual([
+        'chunkIndex',
+        'content',
+        'createdAt',
+        'id',
+        'tokenCount',
+      ]);
+    });
+
+    it('reports staleness by comparing the two hashes', async () => {
+      prisma.document.findFirst.mockResolvedValue({
+        id: DOC,
+        embeddingStatus: EmbeddingStatus.PENDING,
+        contentHash: 'new-hash',
+        embeddedContentHash: 'old-hash',
+      });
+      prisma.chunk.findMany.mockResolvedValue([
+        {
+          id: 'c0',
+          chunkIndex: 0,
+          content: 'a',
+          tokenCount: 10,
+          createdAt: new Date(),
+        },
+        {
+          id: 'c1',
+          chunkIndex: 1,
+          content: 'b',
+          tokenCount: 15,
+          createdAt: new Date(),
+        },
+      ]);
+
+      const result = await service.listChunks(ORG, DOC);
+
+      expect(result.stale).toBe(true);
+      expect(result.chunkCount).toBe(2);
+      expect(result.totalTokens).toBe(25);
+    });
+
+    it('is not stale when both hashes agree', async () => {
+      prisma.document.findFirst.mockResolvedValue({
+        id: DOC,
+        embeddingStatus: EmbeddingStatus.READY,
+        contentHash: 'same',
+        embeddedContentHash: 'same',
+      });
+
+      expect((await service.listChunks(ORG, DOC)).stale).toBe(false);
+    });
+
+    /**
+     * A never-embedded document has `embeddedContentHash: null`, which must read
+     * as stale rather than as "matches nothing, so fine".
+     */
+    it('treats a never-embedded document as stale', async () => {
+      prisma.document.findFirst.mockResolvedValue({
+        id: DOC,
+        embeddingStatus: EmbeddingStatus.PENDING,
+        contentHash: 'h',
+        embeddedContentHash: null,
+      });
+
+      expect((await service.listChunks(ORG, DOC)).stale).toBe(true);
+    });
+  });
+
+  describe('requestReembed', () => {
+    const existing = { id: DOC, createdById: AUTHOR };
+
+    it("reports another org's document as not found", async () => {
+      prisma.document.findFirst.mockResolvedValue(null);
+
+      await expect(
+        service.requestReembed(OTHER_ORG, AUTHOR, Role.OWNER, DOC),
+      ).rejects.toThrow(NotFoundException);
+      expect(embeddingQueue.enqueue).not.toHaveBeenCalled();
+    });
+
+    /**
+     * The same predicate as editing, not a role check — re-embedding is a
+     * consequence of writing, so whoever may edit may retry the indexing.
+     */
+    it('rejects a MEMBER re-embedding a document they did not write', async () => {
+      prisma.document.findFirst.mockResolvedValue(existing);
+
+      await expect(
+        service.requestReembed(ORG, OTHER_USER, Role.MEMBER, DOC),
+      ).rejects.toThrow(ForbiddenException);
+      expect(embeddingQueue.enqueue).not.toHaveBeenCalled();
+    });
+
+    it('allows the author, who is only a MEMBER', async () => {
+      prisma.document.findFirst.mockResolvedValue(existing);
+      prisma.document.updateMany.mockResolvedValue({ count: 1 });
+
+      await expect(
+        service.requestReembed(ORG, AUTHOR, Role.MEMBER, DOC),
+      ).resolves.toMatchObject({ embeddingStatus: EmbeddingStatus.PENDING });
+      expect(embeddingQueue.enqueue).toHaveBeenCalledWith(DOC, ORG);
+    });
+
+    it('allows an ADMIN who did not write it', async () => {
+      prisma.document.findFirst.mockResolvedValue(existing);
+      prisma.document.updateMany.mockResolvedValue({ count: 1 });
+
+      await expect(
+        service.requestReembed(ORG, OTHER_USER, Role.ADMIN, DOC),
+      ).resolves.toBeDefined();
+    });
+
+    /**
+     * The PROCESSING guard lives in the UPDATE's WHERE clause, not in a read
+     * beforehand — two clicks a millisecond apart must not both pass.
+     */
+    it('guards against double-processing inside the write, not before it', async () => {
+      prisma.document.findFirst.mockResolvedValue(existing);
+      prisma.document.updateMany.mockResolvedValue({ count: 1 });
+
+      await service.requestReembed(ORG, AUTHOR, Role.MEMBER, DOC);
+
+      expect(prisma.document.updateMany).toHaveBeenCalledWith({
+        where: {
+          id: DOC,
+          orgId: ORG,
+          embeddingStatus: { not: EmbeddingStatus.PROCESSING },
+        },
+        data: { embeddingStatus: EmbeddingStatus.PENDING },
+      });
+    });
+
+    it('answers 409 when the document is already being embedded', async () => {
+      prisma.document.findFirst.mockResolvedValue(existing);
+      prisma.document.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(
+        service.requestReembed(ORG, AUTHOR, Role.MEMBER, DOC),
+      ).rejects.toThrow(ConflictException);
+      expect(embeddingQueue.enqueue).not.toHaveBeenCalled();
+    });
+
+    /**
+     * `embeddedContentHash` records what was last successfully embedded. Clearing
+     * it here would destroy the only fact that keeps staleness detectable if this
+     * attempt fails too.
+     */
+    it('does not clear embeddedContentHash', async () => {
+      prisma.document.findFirst.mockResolvedValue(existing);
+      prisma.document.updateMany.mockResolvedValue({ count: 1 });
+
+      await service.requestReembed(ORG, AUTHOR, Role.MEMBER, DOC);
+
+      const data = prisma.document.updateMany.mock.calls[0][0].data as Record<
+        string,
+        unknown
+      >;
+      expect(data).not.toHaveProperty('embeddedContentHash');
     });
   });
 

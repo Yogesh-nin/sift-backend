@@ -103,8 +103,30 @@ const PLACEHOLDER_JWT_SECRET = 'dev-secret-change-me';
         TRUST_PROXY: Joi.string().allow('').optional(),
         // Where the Google OAuth callback sends the browser back to.
         FRONTEND_URL: Joi.string().uri().allow('').optional(),
+        // Whether this process consumes embedding jobs. `false` makes it a
+        // producer only, which is how the API and the worker get split across
+        // separate deployments without a code change. Validated here so a typo
+        // fails the boot rather than silently leaving nothing consuming the queue.
+        EMBEDDING_WORKER_ENABLED: Joi.boolean().empty('').default(true),
+        // Which EmbeddingProvider implementation is wired up. `fake` derives vectors
+        // from a hash so the pipeline runs offline and deterministically; it is what
+        // the e2e suite selects. Anything other than these two values fails the boot
+        // rather than falling through to a default, because "embeddings silently
+        // stopped being real" is not a state worth being tolerant about.
+        EMBEDDING_PROVIDER: Joi.string()
+          .valid('gemini', 'fake')
+          .empty('')
+          .default('gemini'),
+        // Required once the Gemini provider is selected — which is the default.
+        // This was optional through M2, when nothing called it; leaving it optional
+        // now would let the app boot fully configured to embed and fail on the first
+        // job instead of at startup.
+        GEMINI_API_KEY: Joi.string().when('EMBEDDING_PROVIDER', {
+          is: 'gemini',
+          then: Joi.string().required(),
+          otherwise: Joi.string().allow('').optional(),
+        }),
         // Optional integrations: absent is fine, the app degrades rather than failing.
-        GEMINI_API_KEY: Joi.string().allow('').optional(),
         GOOGLE_CLIENT_ID: Joi.string().allow('').optional(),
         GOOGLE_CLIENT_SECRET: Joi.string().allow('').optional(),
         GOOGLE_CALLBACK_URL: Joi.string().uri().allow('').optional(),

@@ -25,6 +25,7 @@ import {
   DEFAULT_PAGE_SIZE,
   MAX_DOCUMENTS_PER_ORG,
 } from './documents.constants';
+import { EmbeddingQueueService } from '../embeddings/embedding-queue.service';
 
 /** Author/editor projection. Never `include: { createdBy: true }` — see below. */
 const PERSON_SELECT = { id: true, name: true, email: true } as const;
@@ -102,12 +103,15 @@ function orderFor(
  */
 @Injectable()
 export class DocumentsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly embeddingQueue: EmbeddingQueueService,
+  ) {}
 
   async create(orgId: string, createdById: string, dto: CreateDocumentDto) {
     await this.assertUnderQuota(orgId);
 
-    return this.prisma.document.create({
+    const document = await this.prisma.document.create({
       data: {
         orgId,
         createdById,
@@ -123,6 +127,14 @@ export class DocumentsService {
       },
       select: DETAIL_SELECT,
     });
+
+    // Enqueued after the write has committed, never inside a transaction with it.
+    // A job queued from inside an open transaction can be picked up by a worker
+    // before the row is visible to any other connection, and the worker then finds
+    // nothing — a "document not found" that depends entirely on timing.
+    await this.embeddingQueue.enqueue(document.id, orgId);
+
+    return document;
   }
 
   /**
@@ -281,6 +293,14 @@ export class DocumentsService {
       });
     }
 
+    // Only a real content change is re-embedded. A title-only edit, or a PATCH
+    // resending byte-identical content, leaves the vectors valid — re-embedding
+    // them would spend quota to produce the same rows and blank the document out
+    // of search while it reindexed.
+    if (contentChanged) {
+      await this.embeddingQueue.enqueue(documentId, orgId);
+    }
+
     return this.findOne(orgId, documentId);
   }
 
@@ -320,6 +340,123 @@ export class DocumentsService {
     if (result.count === 0) {
       throw new NotFoundException('Document not found');
     }
+  }
+
+  /**
+   * How a document was split for embedding.
+   *
+   * Readable by any member, unlike the write paths: it is a read of content they
+   * can already fetch in full, rearranged. Refusing it to non-authors would
+   * withhold an *explanation* of results the same person is allowed to see, which
+   * protects nothing.
+   *
+   * The document is looked up first, scoped by `orgId`, and the chunk query is
+   * scoped again. Querying chunks by `documentId` alone would have answered for
+   * another tenant's document — the composite foreign key guarantees a chunk's
+   * `orgId` matches its parent, which makes the second filter redundant against
+   * the data and not against a mistake in this method.
+   */
+  async listChunks(orgId: string, documentId: string) {
+    const document = await this.prisma.document.findFirst({
+      where: { id: documentId, orgId },
+      select: {
+        id: true,
+        embeddingStatus: true,
+        contentHash: true,
+        embeddedContentHash: true,
+      },
+    });
+    if (!document) {
+      throw new NotFoundException('Document not found');
+    }
+
+    const chunks = await this.prisma.chunk.findMany({
+      where: { documentId, orgId },
+      // No `embedding`: it is 768 floats a client cannot use, and similarity
+      // search belongs next to the index rather than in a browser.
+      select: {
+        id: true,
+        chunkIndex: true,
+        content: true,
+        tokenCount: true,
+        createdAt: true,
+      },
+      orderBy: { chunkIndex: 'asc' },
+    });
+
+    return {
+      documentId: document.id,
+      embeddingStatus: document.embeddingStatus,
+      // D-52's definition, surfaced: two facts compared, not a flag.
+      stale: document.contentHash !== document.embeddedContentHash,
+      chunkCount: chunks.length,
+      totalTokens: chunks.reduce((sum, chunk) => sum + chunk.tokenCount, 0),
+      data: chunks,
+    };
+  }
+
+  /**
+   * Queue a document to be embedded again.
+   *
+   * Exists because `FAILED` is otherwise a dead end: the job's retries are spent,
+   * the reconciler deliberately will not pick it up, and without this the only way
+   * back is to edit the document — which means changing content you did not want
+   * to change in order to fix indexing.
+   *
+   * **Permission is `assertCanMutateDocument`, the same predicate as editing**, and
+   * not an ADMIN/OWNER role check. Re-embedding is a consequence of writing, and a
+   * MEMBER who may create and edit a document but may not retry the indexing their
+   * own edit triggered would be a strange place to draw a line.
+   *
+   * The PROCESSING guard is a compare-and-swap rather than a read-then-check, so
+   * two clicks a millisecond apart cannot both pass. Note the guard is only
+   * meaningful because the reconciler releases documents stranded in PROCESSING —
+   * without it, a worker that died would make this endpoint refuse forever, exactly
+   * when it is the thing someone needs.
+   */
+  async requestReembed(
+    orgId: string,
+    actorUserId: string,
+    actorRole: Role,
+    documentId: string,
+  ) {
+    const existing = await this.prisma.document.findFirst({
+      where: { id: documentId, orgId },
+      select: { id: true, createdById: true },
+    });
+    if (!existing) {
+      throw new NotFoundException('Document not found');
+    }
+
+    assertCanMutateDocument(actorUserId, actorRole, existing.createdById);
+
+    const claimed = await this.prisma.document.updateMany({
+      where: {
+        id: documentId,
+        orgId,
+        embeddingStatus: { not: EmbeddingStatus.PROCESSING },
+      },
+      // Deliberately not touching `embeddedContentHash`. It records what was last
+      // successfully embedded, and clearing it would discard the one fact that
+      // makes staleness detectable if this attempt also fails.
+      data: { embeddingStatus: EmbeddingStatus.PENDING },
+    });
+
+    if (claimed.count === 0) {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message:
+          'This document is currently being embedded — wait for it to finish before retrying',
+      });
+    }
+
+    await this.embeddingQueue.enqueue(documentId, orgId);
+
+    return {
+      documentId,
+      embeddingStatus: EmbeddingStatus.PENDING,
+    };
   }
 
   /**
