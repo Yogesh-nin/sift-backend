@@ -10,6 +10,7 @@ import { MailerModule } from './common/mailer/mailer.module';
 import { AuthModule } from './auth/auth.module';
 import { OrgsModule } from './orgs/orgs.module';
 import { DocumentsModule } from './documents/documents.module';
+import { SearchModule } from './search/search.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { OrgMembershipGuard } from './common/guards/org-membership.guard';
 import { RolesGuard } from './common/guards/roles.guard';
@@ -141,6 +142,7 @@ const PLACEHOLDER_JWT_SECRET = 'dev-secret-change-me';
     AuthModule,
     OrgsModule,
     DocumentsModule,
+    SearchModule,
   ],
   controllers: [AppController],
   providers: [

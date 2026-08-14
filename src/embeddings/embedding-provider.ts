@@ -101,6 +101,30 @@ export function normalize(vector: number[]): number[] {
   return vector.map((value) => value / magnitude);
 }
 
+/**
+ * Whether a vector points anywhere at all.
+ *
+ * The check `normalize`'s comment promises and nothing used to perform. A vector
+ * of all zeros — or one carrying a `NaN` — survives normalisation unchanged and
+ * looks entirely ordinary in storage, and the damage surfaces much later and
+ * somewhere else: **pgvector returns `NaN` for cosine distance against a zero
+ * vector**, `1 - NaN` is `NaN`, and `JSON.stringify` turns that into `null`. So a
+ * single directionless vector puts `"score": null` on the wire against a contract
+ * that promises a number, and a directionless *query* vector does it to every
+ * result at once.
+ *
+ * Rejecting it here catches both paths, since search and the worker embed through
+ * the same provider.
+ */
+export function hasDirection(values: number[]): boolean {
+  let sumOfSquares = 0;
+  for (const value of values) {
+    if (!Number.isFinite(value)) return false;
+    sumOfSquares += value * value;
+  }
+  return sumOfSquares > 0;
+}
+
 @Injectable()
 export class GeminiEmbeddingProvider extends EmbeddingProvider {
   readonly dimensions = EMBEDDING_DIMENSIONS;
@@ -171,6 +195,13 @@ export class GeminiEmbeddingProvider extends EmbeddingProvider {
       if (values.length !== EMBEDDING_DIMENSIONS) {
         throw new ServiceUnavailableException(
           `Embedding ${index} has ${values.length} dimensions, expected ${EMBEDDING_DIMENSIONS}`,
+        );
+      }
+      // Right dimensions, no direction — stored happily, then poisons cosine
+      // distance with NaN whenever it is compared. See `hasDirection`.
+      if (!hasDirection(values)) {
+        throw new ServiceUnavailableException(
+          `Embedding ${index} has no direction — every component is zero or non-finite`,
         );
       }
       return normalize(values);

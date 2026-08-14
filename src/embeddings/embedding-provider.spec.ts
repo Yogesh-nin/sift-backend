@@ -2,6 +2,7 @@ import {
   EMBEDDING_DIMENSIONS,
   EmbeddingTask,
   FakeEmbeddingProvider,
+  hasDirection,
   normalize,
 } from './embedding-provider';
 
@@ -44,6 +45,47 @@ describe('normalize', () => {
     const once = normalize([1, 2, 3, 4]);
     const twice = normalize(once);
     once.forEach((v, i) => expect(twice[i]).toBeCloseTo(v, 12));
+  });
+});
+
+describe('hasDirection', () => {
+  it('accepts an ordinary vector', () => {
+    expect(hasDirection([0.1, -0.2, 0.3])).toBe(true);
+  });
+
+  it('accepts a vector that is almost, but not entirely, zero', () => {
+    expect(hasDirection([0, 0, 1e-12, 0])).toBe(true);
+  });
+
+  it('rejects an all-zero vector', () => {
+    // The case that matters: it survives `normalize` unchanged, stores without
+    // complaint, and only misbehaves later — pgvector answers NaN for cosine
+    // distance against it, which serialises as `null`.
+    expect(hasDirection(new Array<number>(EMBEDDING_DIMENSIONS).fill(0))).toBe(
+      false,
+    );
+  });
+
+  it('rejects a vector carrying NaN or Infinity', () => {
+    expect(hasDirection([1, Number.NaN, 3])).toBe(false);
+    expect(hasDirection([1, Number.POSITIVE_INFINITY, 3])).toBe(false);
+    expect(hasDirection([1, Number.NEGATIVE_INFINITY, 3])).toBe(false);
+  });
+
+  it('rejects an empty vector', () => {
+    expect(hasDirection([])).toBe(false);
+  });
+
+  it('agrees with what normalize can actually normalise', () => {
+    // The two are a pair: `hasDirection` is false for exactly the inputs
+    // `normalize` cannot give a unit length.
+    const zeros = new Array<number>(8).fill(0);
+    expect(hasDirection(zeros)).toBe(false);
+    expect(magnitude(normalize(zeros))).toBe(0);
+
+    const real = [3, 4];
+    expect(hasDirection(real)).toBe(true);
+    expect(magnitude(normalize(real))).toBeCloseTo(1, 10);
   });
 });
 

@@ -4,6 +4,7 @@ import { Prisma } from '../generated/prisma/client';
 import { EmbeddingStatus } from '../generated/prisma/enums';
 import { chunkMarkdown } from './chunk-markdown';
 import { EmbeddingProvider, EmbeddingTask } from './embedding-provider';
+import { toVectorLiteral } from './vector-literal';
 
 /**
  * What one pass of the worker did, returned so the caller can react without
@@ -21,11 +22,6 @@ export type EmbedOutcome =
    * work is discarded rather than written, and the caller re-queues.
    */
   | { status: 'superseded' };
-
-/** pgvector's text input format: `[0.1,0.2,...]`. */
-function toVectorLiteral(vector: number[]): string {
-  return `[${vector.join(',')}]`;
-}
 
 /**
  * Turning a document into chunk rows with vectors attached.

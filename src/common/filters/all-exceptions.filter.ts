@@ -29,6 +29,32 @@ interface ErrorBody {
   details?: Record<string, unknown>;
 }
 
+/** `canceling statement due to statement timeout` — the one P2010 we asked for. */
+const STATEMENT_TIMEOUT_SQLSTATE = '57014';
+
+/**
+ * Digs the driver's original SQLSTATE out of a `P2010`.
+ *
+ * Prisma flattens every raw-query failure into one code, so the only way to tell
+ * a timeout we configured from a genuine fault is the nested adapter error.
+ * Read entirely defensively — this shape is Prisma's to change, and a filter that
+ * throws while classifying an error turns a 503 into a crash.
+ */
+function postgresErrorCode(exception: { meta?: unknown }): string | null {
+  const meta = exception.meta;
+  if (typeof meta !== 'object' || meta === null) return null;
+
+  const adapterError = (meta as { driverAdapterError?: unknown })
+    .driverAdapterError;
+  if (typeof adapterError !== 'object' || adapterError === null) return null;
+
+  const cause = (adapterError as { cause?: unknown }).cause;
+  if (typeof cause !== 'object' || cause === null) return null;
+
+  const code = (cause as { originalCode?: unknown }).originalCode;
+  return typeof code === 'string' ? code : null;
+}
+
 /** Narrows the opt-in `details` key without trusting its shape. */
 function detailsOf(payload: Record<string, unknown>): {
   details?: Record<string, unknown>;
@@ -145,6 +171,39 @@ export class AllExceptionsFilter implements ExceptionFilter {
           message: 'Operation would break a required relation',
           error: 'Bad Request',
         };
+      // The three ways a request runs out of time. All 503 rather than 500,
+      // because "we could not finish in time" is a transient condition the client
+      // can sensibly retry, while a 500 tells it the request will never work. They
+      // are still logged with a stack, because a timeout in normal operation means
+      // something needs sizing.
+      case 'P2024': // timed out acquiring a connection from the pool
+        return {
+          statusCode: HttpStatus.SERVICE_UNAVAILABLE,
+          message: 'The server is busy — try again in a moment',
+          error: 'Service Unavailable',
+        };
+      case 'P2028': // interactive transaction expired
+        return {
+          statusCode: HttpStatus.SERVICE_UNAVAILABLE,
+          message: 'The request took too long to complete — try again',
+          error: 'Service Unavailable',
+        };
+      case 'P2010':
+        // Raw query failed, which is a fault in almost every case. The exception
+        // is a statement timeout: Postgres cancelled the query on purpose,
+        // because we asked it to. Distinguishing them is why the driver's
+        // original SQLSTATE has to be dug out rather than matched on the message.
+        return postgresErrorCode(exception) === STATEMENT_TIMEOUT_SQLSTATE
+          ? {
+              statusCode: HttpStatus.SERVICE_UNAVAILABLE,
+              message: 'The request took too long to complete — try again',
+              error: 'Service Unavailable',
+            }
+          : {
+              statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
+              message: 'Internal server error',
+              error: 'Internal Server Error',
+            };
       default:
         return {
           statusCode: HttpStatus.INTERNAL_SERVER_ERROR,

@@ -44,6 +44,10 @@ function setupSwagger(app: INestApplication): void {
       'documents',
       'Markdown documents, scoped to an organization — the corpus search and chat read from',
     )
+    .addTag(
+      'search',
+      'Semantic search over an organization’s document chunks, ranked by meaning rather than keyword',
+    )
     .addTag('health', 'Service health')
     .build();
 
