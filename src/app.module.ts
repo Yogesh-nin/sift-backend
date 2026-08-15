@@ -11,6 +11,8 @@ import { AuthModule } from './auth/auth.module';
 import { OrgsModule } from './orgs/orgs.module';
 import { DocumentsModule } from './documents/documents.module';
 import { SearchModule } from './search/search.module';
+import { ChatModule } from './chat/chat.module';
+import { ChatProviderModule } from './chat/chat-provider.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { OrgMembershipGuard } from './common/guards/org-membership.guard';
 import { RolesGuard } from './common/guards/roles.guard';
@@ -118,15 +120,33 @@ const PLACEHOLDER_JWT_SECRET = 'dev-secret-change-me';
           .valid('gemini', 'fake')
           .empty('')
           .default('gemini'),
-        // Required once the Gemini provider is selected — which is the default.
-        // This was optional through M2, when nothing called it; leaving it optional
-        // now would let the app boot fully configured to embed and fail on the first
-        // job instead of at startup.
-        GEMINI_API_KEY: Joi.string().when('EMBEDDING_PROVIDER', {
-          is: 'gemini',
-          then: Joi.string().required(),
-          otherwise: Joi.string().allow('').optional(),
-        }),
+        // Which ChatProvider implementation answers questions. `fake` returns a
+        // deterministic, prompt-sensitive answer so the chat path can be tested
+        // offline; it is what the e2e suite selects. Explicit for D-62's reason,
+        // which is sharper for generation than it is for embeddings: a silently
+        // faked *answer* is indistinguishable from a real one to everything
+        // downstream, including the person reading it.
+        CHAT_PROVIDER: Joi.string()
+          .valid('gemini', 'fake')
+          .empty('')
+          .default('gemini'),
+        // Required once either Gemini provider is selected — which is the default
+        // for both. This was optional through M2, when nothing called it; leaving
+        // it optional now would let the app boot fully configured to embed and
+        // answer, then fail on the first job or the first question instead of at
+        // startup.
+        GEMINI_API_KEY: Joi.when(
+          Joi.object({
+            EMBEDDING_PROVIDER: Joi.string().valid('fake').required(),
+            CHAT_PROVIDER: Joi.string().valid('fake').required(),
+          }).unknown(),
+          {
+            // Both faked: no key needed.
+            then: Joi.string().allow('').optional(),
+            // Either one is real: the key is what makes it work.
+            otherwise: Joi.string().required(),
+          },
+        ),
         // Optional integrations: absent is fine, the app degrades rather than failing.
         GOOGLE_CLIENT_ID: Joi.string().allow('').optional(),
         GOOGLE_CLIENT_SECRET: Joi.string().allow('').optional(),
@@ -143,6 +163,8 @@ const PLACEHOLDER_JWT_SECRET = 'dev-secret-change-me';
     OrgsModule,
     DocumentsModule,
     SearchModule,
+    ChatProviderModule,
+    ChatModule,
   ],
   controllers: [AppController],
   providers: [

@@ -35,6 +35,32 @@ function carriesCredentials(req: Request): boolean {
 }
 
 /**
+ * Server-sent event streams, which must not be buffered.
+ *
+ * `compression` accumulates output until it has enough to be worth a gzip block,
+ * and `compressible` classifies `text/event-stream` as compressible because it
+ * matches `text/*`. The combination is quietly fatal to M5's chat: every delta
+ * would sit in the compressor until the answer completed, so the client would
+ * receive the entire response in one burst at the end. The endpoint would pass
+ * every functional test and stream nothing.
+ *
+ * Excluded here rather than relied on `res.flush()` at each write, because that
+ * makes streaming depend on every future call site remembering to flush, and
+ * gzipping a token at a time emits framing overhead larger than the payload.
+ *
+ * Checked on the response's content type rather than the request path: `compression`
+ * evaluates this filter lazily at the first write, by which point the handler has
+ * set its headers, so this catches any event stream the API grows later without
+ * needing to know its route.
+ */
+function isEventStream(res: Response): boolean {
+  const contentType = res.getHeader('Content-Type');
+  return (
+    typeof contentType === 'string' && contentType.includes('text/event-stream')
+  );
+}
+
+/**
  * Gzip for responses large enough to be worth it.
  *
  * A document body is capped at 100,000 characters of markdown, which is about as
@@ -50,7 +76,7 @@ export function setupCompression(app: INestApplication): void {
     compression({
       threshold: COMPRESSION_THRESHOLD_BYTES,
       filter: (req: Request, res: Response) => {
-        if (carriesCredentials(req)) {
+        if (carriesCredentials(req) || isEventStream(res)) {
           return false;
         }
         // Otherwise defer to the library's own judgement, which honours

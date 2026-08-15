@@ -274,18 +274,32 @@ model Chunk {
 }
 
 model ChatSession {
-  id        String    @id @default(cuid())
-  orgId     String
-  userId    String
-  title     String?
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
+  id     String  @id @default(cuid())
+  orgId  String
+  /// The session's owner. Sessions are private to this user (D-79), so `userId`
+  /// is not audit metadata — it is half of the authorization key, and every read
+  /// filters on it alongside `orgId`.
+  userId String
+  /// Derived from the first question rather than asked for; null until then.
+  title  String?
+  /// How many turns have been taken. Bounds the conversation (D-83) and is
+  /// maintained in the same transaction that appends the messages, so it cannot
+  /// drift from `messages`.
+  turnCount Int      @default(0)
+  createdAt DateTime @default(now())
+  /// Last activity, not last edit of the row: bumped whenever a turn is appended,
+  /// because that is what "recent conversation" means. Written by the database
+  /// clock via `chat_sessions_set_timestamps_trg`, per D-59.
+  updatedAt DateTime @updatedAt
 
   org      Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
   user     User         @relation(fields: [userId], references: [id], onDelete: Cascade)
   messages Message[]
 
   @@index([orgId])
+  /// The keyset walk for the session list: scoped to one owner, most recently
+  /// active first. Column order matches the query's WHERE then ORDER BY.
+  @@index([orgId, userId, updatedAt(sort: Desc), id(sort: Desc)])
   @@map("chat_sessions")
 }
 
@@ -294,10 +308,22 @@ model Message {
   chatSessionId String
   role          MessageRole
   content       String
+  /// Which retrieved passages grounded this answer — assistant messages only.
+  ///
+  /// A JSON **snapshot**, deliberately not a foreign key to `chunks` (D-82).
+  /// Chunks are deleted and regenerated wholesale every time a document is
+  /// re-embedded, so a real FK would either cascade away the history that makes
+  /// an answer auditable, or block re-embedding to preserve it. Neither is
+  /// acceptable; a snapshot of what was actually shown to the model is.
+  citations     Json?
   createdAt     DateTime    @default(now())
 
   chatSession ChatSession @relation(fields: [chatSessionId], references: [id], onDelete: Cascade)
 
   @@index([chatSessionId])
+  /// Conversation order. `id` is the tiebreaker for the same reason it is in the
+  /// document cursor: two messages written in one transaction can share a
+  /// timestamp, and a turn whose question and answer swap places is nonsense.
+  @@index([chatSessionId, createdAt, id])
   @@map("messages")
 }

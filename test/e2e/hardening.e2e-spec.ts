@@ -149,6 +149,9 @@ describe('Security hardening (e2e)', () => {
           '/api/v1/orgs/{orgId}/documents/{documentId}/chunks',
           '/api/v1/orgs/{orgId}/documents/{documentId}/reembed',
           '/api/v1/orgs/{orgId}/search',
+          '/api/v1/orgs/{orgId}/chat/sessions',
+          '/api/v1/orgs/{orgId}/chat/sessions/{sessionId}',
+          '/api/v1/orgs/{orgId}/chat/sessions/{sessionId}/messages',
         ]),
       );
 
